@@ -1,8 +1,10 @@
 import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
+import { READ_PROGRESS_KEY, type ReadRunProgress } from '@/entrypoints/utils/readTask';
 import { ensureCleanupAlarm } from './cleanupAlarm';
 import {
     ATTEMPTS_KEY,
+    ATTEMPT_RUNS_KEY,
     CONFIG_KEY,
     LAST_RUN_KEY,
     PROGRESS_KEY,
@@ -11,10 +13,12 @@ import {
     SEARCH_GRANTS_KEY,
     STEP_KEY,
     TASK_KINDS,
+    runStartedAt,
     type CommandReceipt,
     type RunConfig,
     type RunPhase,
     type RunProgress,
+    type TaskAttemptRuns,
     type TaskAttempts,
     type TaskKind,
     type TaskResult,
@@ -26,6 +30,20 @@ import {
 export type { CommandReceipt, RunConfig, RunPhase, RunProgress, TaskKind, TaskResult, TaskResults, TaskRunState, TaskStatus };
 
 let chain: Promise<void> = Promise.resolve();
+
+// Startup cleanup holds this while it closes a previous session's run. A new
+// round that would otherwise start in the gap (the daily alarm firing at
+// launch) is refused and retried by handleStartup after the cleanup, so its
+// alarms and tabs cannot be cleared by the cleanup meant for the old run.
+let startupCleanup = false;
+
+export function beginStartupCleanup(): void {
+    startupCleanup = true;
+}
+
+export function endStartupCleanup(): void {
+    startupCleanup = false;
+}
 
 function enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const run = chain.then(operation, operation);
@@ -56,20 +74,59 @@ export async function currentRun(): Promise<TaskRunState | null> {
 // local run record survives. Leaving it as `running` makes the next automatic
 // start join a round whose tabs are already gone. The record is closed here and
 // the tasks that were still in flight are marked unconfirmed — not resumed.
-export function abandonRun(reason: string): Promise<void> {
+//
+// With `options`, the caller says which round it means to abandon and which
+// session it is: a round started during the current startup is left alone, and
+// a task that never began is recorded as `not-started` instead of `unconfirmed`.
+// Its attempt is rolled back when this round recorded it, so the same day's
+// automatic check can try the work that never happened.
+export interface AbandonOptions {
+    runId?: number;
+    sessionStartedAt?: number;
+}
+
+export function abandonRun(reason: string, options?: AbandonOptions): Promise<void> {
     return enqueue(async () => {
         const state = await read();
         if (!state) return;
+        // The round may have been replaced between the caller's read and this
+        // queued write. Only the round it named may be abandoned.
+        if (options?.runId != null && state.id !== options.runId) return;
+        // A round that began in this session is not a leftover from the last
+        // one; the startup flow must not kill it.
+        if (options?.sessionStartedAt != null && runStartedAt(state) >= options.sessionStartedAt) return;
+
         const results = (await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL)) ?? {};
+        const attempts = options ? (await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)) ?? {} : null;
+        const attemptRuns = options ? (await getStorageItem<TaskAttemptRuns>(ATTEMPT_RUNS_KEY, StorageValues.LOCAL)) ?? {} : null;
+        const progress = options ? await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL) : null;
+        const step = options ? (await getStorageItem<number>(STEP_KEY, StorageValues.LOCAL)) ?? 0 : 0;
+        const readProgress = options ? await getStorageItem<ReadRunProgress>(READ_PROGRESS_KEY, StorageValues.LOCAL) : null;
+        let rolledBack = false;
+
         for (const kind of TASK_KINDS) {
-            if (state[kind] && (!results[kind] || results[kind]?.status === 'running')) {
-                results[kind] = stamped(state.id, { status: 'unconfirmed', reason });
+            if (!state[kind]) continue;
+            const current = results[kind];
+            if (current && current.status !== 'running') continue;
+            const started = options ? taskHadStarted(kind, state, progress, step, readProgress) : true;
+            results[kind] = stamped(state.id, started
+                ? { status: 'unconfirmed', reason }
+                : { status: 'not-started', reason: '浏览器已重启，任务未开始' });
+            // Only an attempt this round wrote may be revoked: an earlier
+            // round's real attempt today must survive a later empty start.
+            if (!started && attempts && attemptRuns && attemptRuns[kind] === state.id) {
+                delete attempts[kind];
+                delete attemptRuns[kind];
+                rolledBack = true;
             }
         }
         await setStorageItem(RESULTS_KEY, results, StorageValues.LOCAL);
-        const progress = await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL);
-        if (progress?.isSearching) {
-            await setStorageItem(PROGRESS_KEY, { ...progress, isSearching: false }, StorageValues.LOCAL);
+        if (rolledBack && attempts && attemptRuns) {
+            await setStorageItems({ [ATTEMPTS_KEY]: attempts, [ATTEMPT_RUNS_KEY]: attemptRuns }, StorageValues.LOCAL);
+        }
+        const searchProgress = await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL);
+        if (searchProgress?.isSearching) {
+            await setStorageItem(PROGRESS_KEY, { ...searchProgress, isSearching: false }, StorageValues.LOCAL);
         }
         // The round's tabs died with the restart too, so their grants point at
         // nothing — and tab ids do not survive a restart, so a leftover grant
@@ -77,6 +134,27 @@ export function abandonRun(reason: string): Promise<void> {
         await setStorageItem(SEARCH_GRANTS_KEY, {}, StorageValues.LOCAL);
         await write(null);
     });
+}
+
+// Positive evidence that a task actually began. A round abandoned milliseconds
+// after it started has none of these: step 0, no search tab, no dashboard tab,
+// no reading progress for this round.
+function taskHadStarted(
+    kind: TaskKind,
+    state: TaskRunState,
+    progress: RunProgress | null,
+    step: number,
+    readProgress: ReadRunProgress | null
+): boolean {
+    switch (kind) {
+        case 'search':
+            return step > 0 || (progress?.opened ?? 0) > 0 || (state.searchTabIds?.length ?? 0) > 0;
+        case 'daily':
+        case 'claim':
+            return state.dashboardStartedAt != null || state.dashboardTabId != null;
+        case 'read':
+            return readProgress?.runId === state.id;
+    }
 }
 
 async function stepIsFree(runId: number, step: number, kind: TaskKind): Promise<boolean> {
@@ -101,6 +179,7 @@ export function claimStep(runId: number, step: number, kind: TaskKind): Promise<
 // joins that round instead of opening another search and another dashboard.
 export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: number; started: boolean }> {
     return enqueue(async () => {
+        if (startupCleanup) return { id: 0, started: false };
         const state = await read();
         if (state) return { id: state.id, started: false };
         // A round that ends and another that starts inside the same millisecond —
@@ -219,11 +298,17 @@ export async function isRunStopping(runId: number): Promise<boolean> {
     return state?.id === runId && state.phase === 'stopping';
 }
 
-export function noteAttempt(kind: TaskKind, dateId: string): Promise<void> {
+export function noteAttempt(kind: TaskKind, dateId: string, runId?: number): Promise<void> {
     return enqueue(async () => {
         const attempts = (await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)) ?? {};
         attempts[kind] = dateId;
-        await setStorageItem(ATTEMPTS_KEY, attempts, StorageValues.LOCAL);
+        if (runId == null) {
+            await setStorageItem(ATTEMPTS_KEY, attempts, StorageValues.LOCAL);
+            return;
+        }
+        const attemptRuns = (await getStorageItem<TaskAttemptRuns>(ATTEMPT_RUNS_KEY, StorageValues.LOCAL)) ?? {};
+        attemptRuns[kind] = runId;
+        await setStorageItems({ [ATTEMPTS_KEY]: attempts, [ATTEMPT_RUNS_KEY]: attemptRuns }, StorageValues.LOCAL);
     });
 }
 
@@ -252,6 +337,17 @@ export function writeProgressIfRunning(runId: number, progress: RunProgress): Pr
         if (!state || state.id !== runId || state.phase !== 'running' || !state.search) return false;
         await setStorageItem(PROGRESS_KEY, progress, StorageValues.LOCAL);
         return true;
+    });
+}
+
+// Marks that this round's dashboard visit actually started. Recorded before the
+// tab is created, so a startup that lands between the create and the tab id
+// still sees the task as begun and keeps its attempt.
+export function noteDashboardStart(runId: number): Promise<void> {
+    return enqueue(async () => {
+        const state = await read();
+        if (!state || state.id !== runId || state.phase !== 'running') return;
+        await write({ ...state, dashboardStartedAt: Date.now() });
     });
 }
 
@@ -323,6 +419,20 @@ export type SearchTabGrants = Record<string, number>;
 
 export async function readSearchGrants(): Promise<SearchTabGrants> {
     return (await getStorageItem<SearchTabGrants>(SEARCH_GRANTS_KEY, StorageValues.LOCAL)) ?? {};
+}
+
+// Startup cleanup for grants: a grant names the round that issued it, so one
+// from an earlier session can be dropped without touching a round the daily
+// alarm started during this startup. Old tab ids do not survive a restart and
+// may be reused, so a leftover grant must not outlive the session.
+export function clearSearchGrantsBefore(sessionStartedAt: number): Promise<void> {
+    return enqueue(async () => {
+        const grants = await readSearchGrants();
+        const kept = Object.fromEntries(
+            Object.entries(grants).filter(([, runId]) => runId >= sessionStartedAt)
+        );
+        await setStorageItem(SEARCH_GRANTS_KEY, kept, StorageValues.LOCAL);
+    });
 }
 
 // A stop, or the search toggle turned off, revokes what that round granted.

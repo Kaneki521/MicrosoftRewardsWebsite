@@ -8,14 +8,14 @@ export interface StatusView {
     tone: StatusTone;
 }
 
-const NEEDS_HANDLING: ReadonlySet<TaskStatus> = new Set(['failed', 'unconfirmed']);
+const NEEDS_HANDLING: ReadonlySet<TaskStatus> = new Set(['failed', 'unconfirmed', 'not-started']);
 
 export function needsHandling(result: TaskResult | undefined): boolean {
     return result != null && NEEDS_HANDLING.has(result.status);
 }
 
-// Failed and unconfirmed are the items the user still has to look at.
-// A cancel is shown on its own row and is not one of those.
+// Failed, unconfirmed and never-started are the items the user still has to
+// look at. A cancel is shown on its own row and is not one of those.
 export function countNeedsHandling(results: TaskResults): number {
     return TASK_KINDS.filter((kind) => needsHandling(results[kind])).length;
 }
@@ -55,6 +55,7 @@ export function statusView(input: {
     const rows = present(resultsOfRound(input.results, null));
     if (rows.some((result) => result.status === 'failed')) return { text: '本轮有任务失败', tone: 'attention' };
     if (rows.some((result) => result.status === 'unconfirmed')) return { text: '部分结果待确认', tone: 'attention' };
+    if (rows.some((result) => result.status === 'not-started')) return { text: '本轮有任务未执行', tone: 'attention' };
     if (rows.some((result) => result.status === 'cancelled')) return { text: '本轮已停止', tone: 'attention' };
     if (rows.length > 0 && rows.every((result) => result.status === 'completed' || result.status === 'not-needed')) {
         return { text: '本轮已完成', tone: 'done' };

@@ -71,6 +71,11 @@ describe('resultsOfRound 与跨轮次的 outcome', () => {
         expect(view({ results: mixed }).text).toBe('本轮有任务失败');
     });
 
+    it('reports a task that never started separately from an unconfirmed one', () => {
+        expect(view({ results: { read: result('not-started') } }).text).toBe('本轮有任务未执行');
+        expect(view({ results: { read: result('unconfirmed') } }).text).toBe('部分结果待确认');
+    });
+
     it('scopes a running round to the live id, not the newest rows', () => {
         const stored: TaskResults = {
             search: { status: 'running', runId: 7 },
@@ -93,12 +98,13 @@ describe('resultsOfRound 与跨轮次的 outcome', () => {
 });
 
 describe('countNeedsHandling', () => {
-    it('counts failed and unconfirmed, and leaves a cancel out', () => {
+    it('counts failed, unconfirmed and not-started, and leaves a cancel out', () => {
         expect(countNeedsHandling({
             search: result('failed'),
             daily: result('unconfirmed'),
             claim: result('cancelled'),
-        })).toBe(2);
+            read: result('not-started'),
+        })).toBe(3);
         expect(countNeedsHandling({ search: result('cancelled') })).toBe(0);
         expect(countNeedsHandling({ search: result('completed'), daily: result('not-needed') })).toBe(0);
     });

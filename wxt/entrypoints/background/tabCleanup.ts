@@ -1,5 +1,5 @@
 import { browser } from 'wxt/browser';
-import { getStorageItem, setStorageItem } from '@/entrypoints/hooks/useStorage';
+import { getStorageItem, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { DASHBOARD_MAX_LIFETIME_MS, RUN_KEY, type TaskRunState } from '@/entrypoints/utils/runState';
 import { READ_ROUND_FALLBACK_MS } from '@/entrypoints/utils/readTask';
@@ -17,6 +17,13 @@ export { isCleanupAlarm };
 type TrackedTabs = Record<string, number>;
 
 const REGISTRY_KEY = 'trackedTabs';
+// When each registration was made. A registration older than the current
+// session points at a tab id the previous session owned; ids are reused after
+// a restart, so those entries must go while a round started this session keeps
+// its own. Missing entries are treated as older than any session.
+const SINCE_KEY = 'trackedTabsSince';
+
+type TrackedSince = Record<string, number>;
 
 // How long a search round may go without recording a next-step deadline before
 // a sweep treats it as abandoned. Generous on purpose: the longest legitimate
@@ -32,7 +39,12 @@ const SEARCH_ROUND_FALLBACK_MS = 30 * 60 * 1000;
 export function trackTab(tabId: number, closeAfterMs: number): Promise<void> {
     return enqueue(async () => {
         const tracked = await readRegistry();
-        await writeRegistry({ ...tracked, [tabId]: Date.now() + closeAfterMs });
+        const since = await readSince();
+        const now = Date.now();
+        await setStorageItems({
+            [REGISTRY_KEY]: { ...tracked, [tabId]: now + closeAfterMs },
+            [SINCE_KEY]: { ...since, [tabId]: now },
+        }, StorageValues.LOCAL);
         await ensureCleanupAlarm();
     });
 }
@@ -168,6 +180,22 @@ export function clearTrackedTabs(): Promise<void> {
     return enqueue(() => saveRemaining({}));
 }
 
+// Startup cleanup that keeps a round started during this session intact: only
+// registrations made before `sessionStartedAt` are dropped. A run that the
+// daily alarm started while the browser was launching may already have tracked
+// a tab; clearing the whole registry would leave that tab to leak if the worker
+// died before its timer ran.
+export function clearTrackedTabsBefore(sessionStartedAt: number): Promise<void> {
+    return enqueue(async () => {
+        const tracked = await readRegistry();
+        const since = await readSince();
+        const kept = Object.fromEntries(
+            Object.entries(tracked).filter(([tabId]) => (since[tabId] ?? 0) >= sessionStartedAt)
+        );
+        await saveRemaining(kept);
+    });
+}
+
 // One chain for every read-modify-write of the registry. A second call that
 // arrives while the first is still awaiting its snapshot has to wait, or the
 // older snapshot is written back over the newer registration. A failure is
@@ -184,8 +212,8 @@ async function readRegistry(): Promise<TrackedTabs> {
     return (await getStorageItem<TrackedTabs>(REGISTRY_KEY, StorageValues.LOCAL)) ?? {};
 }
 
-async function writeRegistry(tracked: TrackedTabs): Promise<void> {
-    await setStorageItem(REGISTRY_KEY, tracked, StorageValues.LOCAL);
+async function readSince(): Promise<TrackedSince> {
+    return (await getStorageItem<TrackedSince>(SINCE_KEY, StorageValues.LOCAL)) ?? {};
 }
 
 // Nothing tracked means nothing to close, so the alarm is dropped rather than
@@ -197,7 +225,9 @@ async function writeRegistry(tracked: TrackedTabs): Promise<void> {
 // before the next one is armed. Limiting that to a search-only or stopping
 // round dropped the alarm while a mixed round's search was still running.
 async function saveRemaining(tracked: TrackedTabs): Promise<void> {
-    await writeRegistry(tracked);
+    const since = await readSince();
+    const keptSince = Object.fromEntries(Object.entries(since).filter(([tabId]) => tabId in tracked));
+    await setStorageItems({ [REGISTRY_KEY]: tracked, [SINCE_KEY]: keptSince }, StorageValues.LOCAL);
     if (Object.keys(tracked).length === 0 && !(await runNeedsSweep())) {
         await browser.alarms.clear(CLEANUP_ALARM);
         return;

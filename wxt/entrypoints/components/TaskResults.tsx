@@ -29,6 +29,7 @@ const STATUS_TEXT: Record<TaskStatus, string> = {
     failed: '失败',
     unconfirmed: '结果待确认',
     cancelled: '已取消',
+    'not-started': '未执行',
 };
 
 const ORDER: TaskKind[] = ['search', 'daily', 'claim', 'read'];
@@ -47,6 +48,7 @@ const TONE: Record<TaskStatus, Tone> = {
     failed: 'attention',
     unconfirmed: 'attention',
     cancelled: 'attention',
+    'not-started': 'attention',
 };
 
 interface TaskResultsProps {
@@ -125,7 +127,7 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
     // The row's retry button is held while its receipt is in flight, so a
     // double click sends one command instead of a second one to be refused.
     const [pending, setPending] = useState(false);
-    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled');
+    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled' || result.status === 'not-started');
     // The gate is checked in the handler as well as on the button: a click can
     // be dispatched around the disabled attribute.
     const retryBlocked = pending || settingsNotReady;

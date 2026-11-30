@@ -108,6 +108,18 @@ describe('阅读任务执行器', () => {
         await stopReading();
     });
 
+    it('服务器已完成时写明已完成，而不是单轮上限', async () => {
+        vi.mocked(getReadTask).mockResolvedValue({ progress: 30, max: 30 });
+        const run = await beginRun(['read'], CONFIG);
+
+        await startReading(run.id);
+
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.read?.status).toBe('completed');
+        expect(results?.read?.reason).toBe('阅读任务已完成：30/30');
+        expect(submitReadActivity).not.toHaveBeenCalled();
+    });
+
     it('没有授权时结果是失败，并说明要去设置里授权', async () => {
         vi.mocked(getReadAuth).mockResolvedValue(null);
         const run = await beginRun(['read'], CONFIG);

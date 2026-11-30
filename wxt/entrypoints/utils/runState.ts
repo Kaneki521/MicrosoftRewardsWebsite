@@ -15,7 +15,7 @@ export type RunPhase = 'running' | 'stopping';
 // because the points are already claimed). `unconfirmed` is everything we cannot
 // prove: a click that never answered, a page that timed out, a DOM we no longer
 // recognise. Neither of those is a success, and neither is retried by the alarm.
-export type TaskStatus = 'running' | 'completed' | 'not-needed' | 'failed' | 'unconfirmed' | 'cancelled';
+export type TaskStatus = 'running' | 'completed' | 'not-needed' | 'failed' | 'unconfirmed' | 'cancelled' | 'not-started';
 
 export interface TaskResult {
     status: TaskStatus;
@@ -63,6 +63,11 @@ export interface TaskRunState {
     // round once its own page is past the deadline.
     dashboardTabId?: number;
     dashboardDeadline?: number;
+    // Set as soon as the dashboard visit starts, before the tab exists. It is
+    // the evidence that daily/claim actually began, used when a startup abandons
+    // the round: a task with this flag keeps its attempt, one without it is
+    // recorded as not-started and may be retried the same day.
+    dashboardStartedAt?: number;
     // When the next search step is due, plus a wake-up allowance. Search has no
     // page of its own to be judged by, including when this round also opened the
     // dashboard, so without this an in-flight round whose worker died between
@@ -108,6 +113,12 @@ export type TaskAttempts = {
     read?: string;
 };
 
+// Which round recorded the attempt above. A round abandoned before the task
+// actually started rolls its attempt back, so the same day's automatic check
+// can retry work that was never done. Old installs have no mapping (and no
+// rollback): the attempt stays, which is the old behaviour.
+export type TaskAttemptRuns = Partial<Record<TaskKind, number>>;
+
 // Safety cap: close the dashboard tab even if the content script never reports
 // done (page failed to render the daily sets, message dropped, etc.). Also the
 // hard bound on how long a round may stay unresolved: the durable sweep uses it
@@ -122,12 +133,22 @@ export const CONFIG_KEY = 'taskConfig';
 export const PROGRESS_KEY = 'taskProgress';
 export const RESULTS_KEY = 'taskResults';
 export const ATTEMPTS_KEY = 'taskAttempts';
+export const ATTEMPT_RUNS_KEY = 'taskAttemptRuns';
 // Navigation grants for the search tabs a round opened, keyed by tab id.
 export const SEARCH_GRANTS_KEY = 'searchTabGrants';
 export const MIGRATION_KEY = 'stateMigrationVersion';
 export const LAST_RUN_KEY = 'taskLastRunId';
 
 export const STATE_MIGRATION_VERSION = 1;
+
+// When a run began. `startedAt` was added after the first release of the state
+// model, so an older record only has its id, which is the same millisecond.
+// A record with neither is treated as older than any session.
+export function runStartedAt(run: Pick<TaskRunState, 'startedAt' | 'id'>): number {
+    if (Number.isFinite(run.startedAt)) return run.startedAt;
+    if (Number.isFinite(run.id)) return run.id;
+    return 0;
+}
 
 // The one round the stored results may be spoken for as: the live round's id
 // when there is one, else the newest round the rows themselves can name. Used

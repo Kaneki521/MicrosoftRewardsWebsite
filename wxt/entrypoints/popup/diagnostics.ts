@@ -50,7 +50,7 @@ export interface DiagnosticReport {
 }
 
 const CAUSE_SET: ReadonlySet<string> = new Set(RECOGNITION_CAUSES);
-const STATUS_SET: ReadonlySet<string> = new Set(['running', 'completed', 'not-needed', 'failed', 'unconfirmed', 'cancelled']);
+const STATUS_SET: ReadonlySet<string> = new Set(['running', 'completed', 'not-needed', 'failed', 'unconfirmed', 'cancelled', 'not-started']);
 const PHASE_SET: ReadonlySet<string> = new Set(['running', 'stopping']);
 
 function iso(value: unknown): string | null {

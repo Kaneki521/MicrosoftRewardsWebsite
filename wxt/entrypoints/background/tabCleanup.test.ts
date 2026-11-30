@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { fakeBrowser } from 'wxt/testing';
-import { clearTrackedTabs, isCleanupAlarm, sweepStaleTabs, trackTab, untrackTab } from './tabCleanup';
+import { clearTrackedTabs, clearTrackedTabsBefore, isCleanupAlarm, sweepStaleTabs, trackTab, untrackTab } from './tabCleanup';
 import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { PROGRESS_KEY, RESULTS_KEY, RUN_KEY, type RunProgress, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
@@ -367,6 +367,19 @@ describe('tabCleanup', () => {
 
     expect(await openTabIds()).toContain(tabId);
     expect(await fakeBrowser.alarms.get(CLEANUP_ALARM)).toBeUndefined();
+  });
+
+  it('clears only registrations older than the current session', async () => {
+    await openTab(1);
+    const [tabId] = await openTabIds();
+    await trackTab(tabId, 5000);
+    const registered = await getStorageItem<Record<string, number>>('trackedTabs', StorageValues.LOCAL);
+
+    await clearTrackedTabsBefore(0);
+    expect(await getStorageItem('trackedTabs', StorageValues.LOCAL)).toEqual(registered);
+
+    await clearTrackedTabsBefore(Date.now() + 1000);
+    expect(await getStorageItem('trackedTabs', StorageValues.LOCAL)).toEqual({});
   });
 
   it('recognises only its own alarm', () => {

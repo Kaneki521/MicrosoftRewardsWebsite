@@ -5,15 +5,18 @@ import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { DEFAULTS, clampSetting } from '@/entrypoints/utils/settings';
 import { localDateId } from '@/entrypoints/utils/localDate';
 import { setBadgeText } from '@/entrypoints/utils/browserAction';
-import { MIGRATION_KEY, STATE_MIGRATION_VERSION, TASK_KINDS, type CommandReceipt, type RunConfig, type TaskKind, type TaskResult } from '@/entrypoints/utils/runState';
+import { MIGRATION_KEY, STATE_MIGRATION_VERSION, TASK_KINDS, runStartedAt, type CommandReceipt, type RunConfig, type TaskKind, type TaskResult } from '@/entrypoints/utils/runState';
 import { openDailyRewards } from './dailyRewards';
 import { finishSearch, startSearches, stopSearches } from './searchRunner';
 import { finishRead, startReading, stopReading } from './readRunner';
-import { clearTrackedTabs } from './tabCleanup';
-import { abandonRun, beginRun, currentRun, endRun, noteAttempt, readAttempts, recordResult, requestStop, revokeSearchGrants, settleUnresolved } from './taskRun';
+import { clearTrackedTabsBefore } from './tabCleanup';
+import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeSearchGrants, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
 
 const DAILY_CHECK_ALARM = 'dailyCheck';
+// Fallback session boundary when `performance.timeOrigin` is unavailable.
+// Captured when this worker's module loads, before any round it can start.
+const WORKER_STARTED_AT = Date.now();
 // onStartup only fires when the browser actually launches, so a long-lived
 // session that never restarts across a day boundary used to miss the
 // once-per-day gate below entirely. This alarm re-runs that gate periodically
@@ -111,7 +114,7 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
     // survive it and block every later start, while the click answered with a
     // generic refusal that names nothing.
     try {
-        for (const kind of pending) await noteAttempt(kind, today);
+        for (const kind of pending) await noteAttempt(kind, today, run.id);
     } catch {
         // Each cleanup step runs on its own: a settling write that fails must not
         // keep the flag reset or the end-of-run below from running, or the record
@@ -305,16 +308,42 @@ export async function handleInstallOrUpdate(details: { reason: string }): Promis
 
 export async function handleStartup(): Promise<void> {
     await migrateRunState();
-    // A search run never survives a browser restart. Alarms outlive the session
-    // and would resume opening Bing tabs on their own, and the local run record
-    // outlives it too: leaving that record as `running` would make today's
-    // automatic start join a round whose tabs are already gone.
-    await stopSearches();
-    // Reading has no tab to close, only alarms and a short timer; a restart
-    // invalidates both, and its progress record is settled by abandonRun below.
-    await stopReading();
-    await abandonRun('浏览器已重启，未能确认结果');
-    await clearTrackedTabs();
+    // The worker's own start is the boundary between sessions: a run that
+    // began before it belongs to the closed session, one that began after it
+    // (for instance the daily alarm winning the race at launch) is this
+    // session's and must not be killed by the cleanup below.
+    const origin = typeof performance !== 'undefined' ? performance.timeOrigin : Number.NaN;
+    const sessionStartedAt = Number.isFinite(origin) && origin > 0 ? Math.floor(origin) : WORKER_STARTED_AT;
+    const existing = await currentRun();
+    const staleRun = existing != null && runStartedAt(existing) < sessionStartedAt;
+    if (staleRun && existing) {
+        // Hold new rounds out while the old one is closed, otherwise a start
+        // that slips in after the old record ends could lose the alarms this
+        // cleanup is about to clear.
+        beginStartupCleanup();
+        try {
+            // A search run never survives a browser restart. Alarms outlive the
+            // session and would resume opening Bing tabs on their own, and the
+            // local run record outlives it too: leaving that record as
+            // `running` would make today's automatic start join a round whose
+            // tabs are gone.
+            await stopSearches();
+            // Reading has no tab to close, only alarms and a short timer; a
+            // restart invalidates both, and its progress record is settled by
+            // abandonRun.
+            await stopReading();
+            await abandonRun('浏览器已重启，未能确认结果', { runId: existing.id, sessionStartedAt });
+        } finally {
+            endStartupCleanup();
+        }
+    }
+    // Tab ids do not survive a restart. Drop only the registrations that
+    // predate this session, so a round the daily alarm already started keeps
+    // its own tabs tracked.
+    await clearTrackedTabsBefore(sessionStartedAt);
+    // Same idea for navigation grants: keep only those this session's round
+    // issued, so a reused tab id cannot inherit an old permission.
+    await clearSearchGrantsBefore(sessionStartedAt);
     const s = await getStorageItems(['autoRunEnabled'], StorageValues.SYNC);
     if (s.autoRunEnabled ?? DEFAULTS.autoRunEnabled) await checkLastOpened();
     await scheduleDailyCheckAlarm();

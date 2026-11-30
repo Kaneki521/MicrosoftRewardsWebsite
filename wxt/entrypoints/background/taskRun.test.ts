@@ -3,9 +3,10 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { fakeBrowser } from 'wxt/testing';
 import { getStorageItem, setStorageItem } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
-import { RESULTS_KEY, RUN_KEY, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
-import { abandonRun, beginRun, endRun, recordResult, requestStop, settleUnresolved, writeProgressIfRunning } from './taskRun';
+import { ATTEMPTS_KEY, ATTEMPT_RUNS_KEY, RESULTS_KEY, RUN_KEY, SEARCH_GRANTS_KEY, STEP_KEY, TASK_KINDS, type TaskAttemptRuns, type TaskAttempts, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
+import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, endRun, endStartupCleanup, noteAttempt, noteDashboardStart, noteDashboardTab, noteSearchTab, readSearchGrants, recordResult, requestStop, settleUnresolved, writeProgressIfRunning } from './taskRun';
 import { PROGRESS_KEY, type RunProgress } from '@/entrypoints/utils/runState';
+import { READ_PROGRESS_KEY } from '@/entrypoints/utils/readTask';
 
 describe('recordResult', () => {
   beforeEach(() => fakeBrowser.reset());
@@ -160,5 +161,126 @@ describe('writeProgressIfRunning', () => {
 
     expect(written).toBe(true);
     expect(await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL)).toMatchObject({ opened: 2 });
+  });
+});
+
+
+// Startup cleanup must not kill a round the daily alarm started while the
+// browser was launching, and a round abandoned before any task began must not
+// consume the day's attempt for work that never happened.
+describe('abandonRun at startup', () => {
+  beforeEach(() => fakeBrowser.reset());
+
+  const CONFIG = { searches: 5, timeout: 60, closeTime: 5 };
+  const TODAY = '2026-11-30';
+
+  it('leaves a round started in the current session alone', async () => {
+    const run = await beginRun(['search'], CONFIG);
+
+    await abandonRun('浏览器已重启，未能确认结果', {
+      runId: run.id,
+      sessionStartedAt: performance.timeOrigin,
+    });
+
+    expect((await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL))?.id).toBe(run.id);
+    expect((await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL))?.search?.status).toBe('running');
+  });
+
+  it('marks a round that never began as not-started and rolls its attempts back', async () => {
+    const run = await beginRun([...TASK_KINDS], CONFIG);
+    for (const kind of TASK_KINDS) await noteAttempt(kind, TODAY, run.id);
+
+    await abandonRun('浏览器已重启，未能确认结果', {
+      runId: run.id,
+      sessionStartedAt: Date.now() + 1000,
+    });
+
+    const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+    for (const kind of TASK_KINDS) {
+      expect(results?.[kind]).toMatchObject({ status: 'not-started', reason: '浏览器已重启，任务未开始' });
+    }
+    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toEqual({});
+    expect(await getStorageItem<TaskAttemptRuns>(ATTEMPT_RUNS_KEY, StorageValues.LOCAL)).toEqual({});
+    expect(await getStorageItem(RUN_KEY, StorageValues.LOCAL)).toBeNull();
+  });
+
+  it('keeps the attempt and reports unconfirmed once a task actually began', async () => {
+    const run = await beginRun(['search', 'daily', 'read'], CONFIG);
+    for (const kind of ['search', 'daily', 'read'] as const) await noteAttempt(kind, TODAY, run.id);
+    await setStorageItem(STEP_KEY, 1, StorageValues.LOCAL);
+    await setStorageItem(PROGRESS_KEY, { opened: 1, total: 5, isSearching: true }, StorageValues.LOCAL);
+    await noteDashboardTab(run.id, 7, Date.now() + 90000);
+    await setStorageItem(READ_PROGRESS_KEY, {
+      runId: run.id, baseline: 3, max: 30, target: 11, submitted: 1, claimed: 1, isReading: true,
+    }, StorageValues.LOCAL);
+
+    await abandonRun('浏览器已重启，未能确认结果', {
+      runId: run.id,
+      sessionStartedAt: Date.now() + 1000,
+    });
+
+    const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+    for (const kind of ['search', 'daily', 'read'] as const) {
+      expect(results?.[kind]).toMatchObject({ status: 'unconfirmed', reason: '浏览器已重启，未能确认结果' });
+    }
+    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toMatchObject({
+      search: TODAY, daily: TODAY, read: TODAY,
+    });
+  });
+
+  // The dashboard is marked started before its tab exists. A startup that lands
+  // in that gap must keep the attempt, or a claim could be pressed twice.
+  it('treats a dashboard marked started before its tab id as begun', async () => {
+    const run = await beginRun(['daily', 'claim'], CONFIG);
+    for (const kind of ['daily', 'claim'] as const) await noteAttempt(kind, TODAY, run.id);
+    await noteDashboardStart(run.id);
+
+    await abandonRun('浏览器已重启，未能确认结果', {
+      runId: run.id,
+      sessionStartedAt: Date.now() + 1000,
+    });
+
+    const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+    expect(results?.daily?.status).toBe('unconfirmed');
+    expect(results?.claim?.status).toBe('unconfirmed');
+    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toMatchObject({
+      daily: TODAY, claim: TODAY,
+    });
+  });
+
+  it('refuses a new round while startup cleanup is closing the old one', async () => {
+    beginStartupCleanup();
+    try {
+      expect(await beginRun(['search'], CONFIG)).toEqual({ id: 0, started: false });
+    } finally {
+      endStartupCleanup();
+    }
+    expect((await beginRun(['search'], CONFIG)).started).toBe(true);
+  });
+
+  it('drops grants from an earlier session and keeps the current round’s', async () => {
+    const run = await beginRun(['search'], CONFIG);
+    await noteSearchTab(run.id, 1);
+    await setStorageItem(SEARCH_GRANTS_KEY, { '1': run.id, '2': run.id - 1000 }, StorageValues.LOCAL);
+
+    await clearSearchGrantsBefore(run.id);
+
+    expect(await readSearchGrants()).toEqual({ '1': run.id });
+    expect(await getStorageItem(SEARCH_GRANTS_KEY, StorageValues.LOCAL)).toEqual({ '1': run.id });
+  });
+
+  it('does not roll back an attempt written by an earlier round', async () => {
+    // Simulate an earlier round today: the date and mapping name a different id.
+    await setStorageItem(ATTEMPTS_KEY, { search: TODAY }, StorageValues.LOCAL);
+    await setStorageItem(ATTEMPT_RUNS_KEY, { search: 999 }, StorageValues.LOCAL);
+    const run = await beginRun(['search'], CONFIG);
+
+    await abandonRun('浏览器已重启，未能确认结果', {
+      runId: run.id,
+      sessionStartedAt: Date.now() + 1000,
+    });
+
+    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toMatchObject({ search: TODAY });
+    expect((await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL))?.search?.status).toBe('not-started');
   });
 });

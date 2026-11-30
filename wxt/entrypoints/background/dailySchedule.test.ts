@@ -139,10 +139,12 @@ describe('runRewards', () => {
     const set = fakeBrowser.storage.local.set.bind(fakeBrowser.storage.local);
     vi.spyOn(fakeBrowser.storage.local, 'set').mockImplementation(async (items) => {
       const keys = Object.keys(items ?? {});
-      // beginRun batches the results in with the run's other keys; only the
-      // attempt write and the settling write are alone, so only those fail.
-      const lone = keys.length === 1 && (keys[0].includes('taskAttempts') || keys[0].includes('taskResults'));
-      if (lone) throw new Error('write failed');
+      // beginRun batches the results in with the run's other keys. The attempt
+      // write now carries taskAttemptRuns too, so match it by name; the
+      // settling write is still alone under taskResults.
+      const attemptWrite = keys.some((key) => key.includes('taskAttempts'));
+      const loneResults = keys.length === 1 && keys[0].includes('taskResults');
+      if (attemptWrite || loneResults) throw new Error('write failed');
       await set(items);
     });
 
@@ -364,6 +366,21 @@ describe('handleStartup', () => {
     expect(run?.id).not.toBe(5);
     const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
     expect(results?.search?.status).toBe('running');
+  });
+
+  // Regression: the daily alarm can win the launch race and start a round
+  // while handleStartup is still awaiting. That round is this session's, not a
+  // leftover, and must not be abandoned or stopped.
+  it('leaves a round started during this startup alone', async () => {
+    trackCreatedTabs();
+    await seed({});
+    const run = await beginRun(['search'], { searches: 5, timeout: 60, closeTime: 5 });
+
+    await handleStartup();
+    await flushPendingWork();
+
+    expect((await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL))?.id).toBe(run.id);
+    expect((await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL))?.search?.status).toBe('running');
   });
 
   it('does not start a round on startup when auto-run is off', async () => {

@@ -1,7 +1,7 @@
 import { browser } from 'wxt/browser';
 import { getRndInteger } from '@/entrypoints/utils/helpers';
 import { trackTab, untrackTab } from './tabCleanup';
-import { currentRun, endRun, isRunStopping, noteDashboardTab, recordResult, settleUnresolved } from './taskRun';
+import { currentRun, endRun, isRunStopping, noteDashboardStart, noteDashboardTab, recordResult, settleUnresolved } from './taskRun';
 import type { TaskKind, TaskResult, TaskStatus } from '@/entrypoints/utils/runState';
 import { DASHBOARD_MAX_LIFETIME_MS } from '@/entrypoints/utils/runState';
 
@@ -39,6 +39,9 @@ export async function openDailyRewards(runId: number, jobs: DashboardJobs): Prom
         return;
     }
 
+    // Record that the visit began before the tab exists, so a startup that
+    // abandons this round in the gap does not treat daily/claim as never run.
+    await noteDashboardStart(runId);
     const tab = await browser.tabs.create({ url: 'https://rewards.bing.com/dashboard', active: true });
     const dashboardId = tab.id!;
     // A stop that arrived while the tab was being created cannot undo it. The tab

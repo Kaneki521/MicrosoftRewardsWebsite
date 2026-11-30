@@ -200,12 +200,13 @@ export async function startReading(runId: number): Promise<void> {
 
         if (task.progress >= target) {
             await writeProgress({ runId, baseline: task.progress, max: task.max, target, submitted: 0, claimed: 0, isReading: false });
-            // progress >= target can mean the task really is finished, or that
-            // the server cap is higher and the extension's own 11-submission
-            // ceiling is what was reached. Say which one it is.
-            const reason = target < task.max
-                ? `已达单轮上限 ${READ_MAX_SUBMISSIONS} 次：${task.progress}/${task.max}`
-                : `阅读任务已完成：${task.progress}/${task.max}`;
+            // The offer may already be finished, or only the extension's own
+            // 11-submission ceiling may have been reached. Check completion
+            // first: when the server says 30/30, "已达单轮上限 11 次：30/30"
+            // reads as if work was skipped.
+            const reason = task.progress >= task.max
+                ? `阅读任务已完成：${task.progress}/${task.max}`
+                : `已达单轮上限 ${READ_MAX_SUBMISSIONS} 次：${task.progress}/${task.max}`;
             await finishRead(runId, { status: 'completed', reason });
             return;
         }
