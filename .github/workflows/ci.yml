@@ -48,12 +48,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # 3.44.9 is the last stable before 3.47, which deprecated
+          # package:flutter/material.dart and package:flutter/cupertino.dart in
+          # favor of material_ui/cupertino_ui. Move this pin forward only
+          # together with that import migration and a fresh analyze/test run.
+          flutter-version: '3.44.9'
       - run: flutter pub get
       # 2026-11: this job is now blocking. The previously reported analyze
       # issues are fixed, flutter_lints + lints are resolved dependencies
       # (real pub.dev sha256 checksums in pubspec.lock), the cancellation-path
       # tests pass, and a real CI run has confirmed flutter analyze and
-      # flutter test green — continue-on-error is removed.
+      # flutter test green — continue-on-error is removed. The pinned 3.44.9
+      # toolchain keeps analyze strict without the 3.47 deprecation noise.
       - run: flutter analyze
       - run: flutter test
