@@ -10,8 +10,9 @@ import { openDailyRewards } from './dailyRewards';
 import { finishSearch, startSearches, stopSearches } from './searchRunner';
 import { finishRead, startReading, stopReading } from './readRunner';
 import { clearTrackedTabsBefore } from './tabCleanup';
-import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeSearchGrants, settleUnresolved } from './taskRun';
+import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeAttempt, revokeSearchGrants, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
+import { NO_WINDOW_REASON, isWindowUnavailableError, probeNormalWindow } from './tabWindow';
 
 const DAILY_CHECK_ALARM = 'dailyCheck';
 // Fallback session boundary when `performance.timeOrigin` is unavailable.
@@ -106,6 +107,24 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
     const run = await beginRun(pending, plan.config);
     if (!run.started) return { accepted: false, reason: '已有任务运行中' };
 
+    // 浏览器刚启动时，worker 可能先于第一个窗口就绪被唤醒。没有窗口时 tabs.create
+    // 会抛 "No current window"，这一轮就以失败收场；如果这时候已经写下了
+    // "今日已尝试"，六小时后的检查会跳过，当天的任务就彻底做不成了。
+    //
+    // 只读类任务不开标签，不受这条限制。窗口探测本身拿不到答案（个别环境没有
+    // windows API）时不替用户判定，按原来的方式创建标签，让 create 自己报错。
+    const needsWindow = pending.some((kind) => kind !== 'read');
+    const probe = needsWindow ? await probeNormalWindow() : { known: false as const };
+    if (probe.known && probe.windowId == null) {
+        // 这一轮什么都没做：不记尝试，把刚建起来的轮次记录也收掉，让当天后续的
+        // 自动检查可以重跑。
+        await settleUnresolved(run.id, pending, { status: 'failed', reason: NO_WINDOW_REASON }).catch(() => {});
+        await stopSearches().catch(() => {});
+        for (const kind of pending) await endRun(run.id, kind).catch(() => {});
+        return { accepted: false, reason: `${NO_WINDOW_REASON}，请打开一个窗口后重试` };
+    }
+    const windowId = probe.known ? probe.windowId : undefined;
+
     // Record the attempt before any tab opens. A crash after this point still
     // counts as "tried today", so the six-hour alarm does not start a second
     // round. A failure, a cancel and an unconfirmed result are all attempts.
@@ -135,7 +154,7 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
         void openDailyRewards(run.id, {
             doDailySet: pending.includes('daily'),
             doClaim: pending.includes('claim'),
-        }).catch((error: unknown) => failDashboard(run.id, pending, error));
+        }, windowId).catch((error: unknown) => failDashboard(run.id, pending, error));
     }
     if (pending.includes('search')) {
         // The caller is fire-and-forget (an alarm, a startup or a message
@@ -145,9 +164,15 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
         // the same end step as every other search ending, so the flag, the
         // badge and any alarm this round armed are cleared too.
         try {
-            await startSearches(run.id, plan.config);
+            await startSearches(run.id, plan.config, windowId);
         } catch (error) {
-            await finishSearch(run.id, { status: 'failed', reason: reasonOf(error) });
+            // 环境问题（没有窗口）撤回本轮记下的尝试并换个说法；搜索本身失败时
+            // "今日已尝试"照旧保留，和以前一样。
+            if (isWindowUnavailableError(error)) await revokeAttempt(run.id, 'search', today).catch(() => {});
+            await finishSearch(run.id, {
+                status: 'failed',
+                reason: isWindowUnavailableError(error) ? NO_WINDOW_REASON : reasonOf(error),
+            });
         }
     }
     if (pending.includes('read')) {
@@ -166,10 +191,15 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
 }
 
 async function failDashboard(runId: number, pending: TaskKind[], error: unknown): Promise<void> {
-    const result: TaskResult = { status: 'failed', reason: reasonOf(error) };
+    // 浏览器还没有窗口不是任务的失败：撤掉本轮写下的"今日已尝试"，让当天后续的
+    // 自动检查还能重跑；原因也换成能看懂的说法，而不是浏览器的原话。
+    const environmental = isWindowUnavailableError(error);
+    const today = localDateId();
+    const result: TaskResult = { status: 'failed', reason: environmental ? NO_WINDOW_REASON : reasonOf(error) };
     for (const kind of pending) {
         if (kind === 'search' || kind === 'read') continue;
         await recordResult(runId, kind, result);
+        if (environmental) await revokeAttempt(runId, kind, today).catch(() => {});
         await endRun(runId, kind);
     }
 }
@@ -221,8 +251,13 @@ export async function stopRewards(): Promise<CommandReceipt> {
 // that already has an attempt recorded for the local day is skipped inside
 // runRewards. A manual press does not come through here.
 export async function checkLastOpened(): Promise<void> {
-    const s = await getStorageItems(['autoRunEnabled'], StorageValues.SYNC);
+    const s = await getStorageItems(['autoRunEnabled', 'autoRunDelay'], StorageValues.SYNC);
     if (!(s.autoRunEnabled ?? DEFAULTS.autoRunEnabled)) return;
+    // 自动触发与第一次开标签之间留出的缓冲。冷启动时窗口、标签页和 content
+    // script 都可能还没准备好，立即开标签会以"没有可用窗口"结束这一轮。0 表示
+    // 不等待。等待期间 worker 被回收时这一轮什么都没做，下一次自动检查会重来。
+    const delaySeconds = clampSetting('autoRunDelay', s.autoRunDelay);
+    if (delaySeconds > 0) await new Promise<void>((resolve) => setTimeout(resolve, delaySeconds * 1000));
     await runRewards();
 }
 
@@ -296,6 +331,7 @@ export async function handleInstallOrUpdate(details: { reason: string }): Promis
             openFirstResult: DEFAULTS.openFirstResult,
             claimPoints: DEFAULTS.claimPoints,
             autoRunEnabled: DEFAULTS.autoRunEnabled,
+            autoRunDelay: DEFAULTS.autoRunDelay,
             autoRead: DEFAULTS.autoRead,
             readDelay: DEFAULTS.readDelay,
         }, StorageValues.SYNC);

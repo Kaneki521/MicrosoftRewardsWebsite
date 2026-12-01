@@ -45,6 +45,7 @@ function App() {
     const autoReadStore = useStorage<boolean>('autoRead', DEFAULTS.autoRead, StorageValues.SYNC);
     const readDelayStore = useStorage<number>('readDelay', DEFAULTS.readDelay, StorageValues.SYNC);
     const autoRunStore = useStorage<boolean>('autoRunEnabled', DEFAULTS.autoRunEnabled, StorageValues.SYNC);
+    const autoRunDelayStore = useStorage<number>('autoRunDelay', DEFAULTS.autoRunDelay, StorageValues.SYNC);
     const active = activeStore.value;
     const setActive = activeStore.setValue;
     const autoDaily = autoDailyStore.value;
@@ -65,6 +66,8 @@ function App() {
     const setReadDelay = readDelayStore.setValue;
     const autoRunEnabled = autoRunStore.value;
     const setAutoRunEnabled = autoRunStore.setValue;
+    const autoRunDelayStored = autoRunDelayStore.value;
+    const setAutoRunDelay = autoRunDelayStore.setValue;
     const [stopRequested, setStopRequested] = useState(false);
     // The settings live on their own view: the popup is one document, so this is
     // a view switch rather than a route. The diagnostics view sits behind the
@@ -82,6 +85,7 @@ function App() {
     const timeout = clampSetting('timeout', timeoutStored);
     const closeTime = clampSetting('closeTime', closeTimeStored);
     const readDelay = clampSetting('readDelay', readDelayStored);
+    const autoRunDelay = clampSetting('autoRunDelay', autoRunDelayStored);
 
     // The update badge is dismissed once the popup is opened — but the badge
     // doubles as the live search counter, so a running count is left alone.
@@ -175,7 +179,7 @@ function App() {
 
     const status = statusView({ isLoaded, isStopping, isRunning, results });
     const handlingCount = countNeedsHandling(results);
-    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, readDelayStore, autoRunStore];
+    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, readDelayStore, autoRunStore, autoRunDelayStore];
     const saveState = combinedSave(bindings.map((binding) => binding.saveState));
     const loadState = combinedLoad(bindings.map((binding) => binding.loadState));
     // Starting a round uses the values on screen, so it waits until every
@@ -238,6 +242,20 @@ function App() {
                         />
                     </div>
                     <AutoRunNote enabled={autoRunEnabled} attempts={attempts} nextCheck={nextCheck} />
+                    <div className="divider" />
+                    <div className="param-grid">
+                        <NumberInput
+                            id="autoRunDelay"
+                            kind="autoRunDelay"
+                            label="自动执行前等待"
+                            unit="秒"
+                            hint={`${SETTING_LIMITS.autoRunDelay.min}～${SETTING_LIMITS.autoRunDelay.max} 的整数`}
+                            value={autoRunDelay}
+                            onChange={setAutoRunDelay}
+                            disabled={settingsUnreadable}
+                        />
+                    </div>
+                    <p className="field-note">浏览器启动和每约 6 小时的自动检查会先等待这段时间再开标签，给刚启动的浏览器留出窗口与页面就绪的时间；0 表示立即开始。手动「开始任务」不受影响。</p>
                 </section>
 
                 <div className="group">

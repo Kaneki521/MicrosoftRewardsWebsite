@@ -316,6 +316,23 @@ export async function readAttempts(): Promise<TaskAttempts> {
     return (await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)) ?? {};
 }
 
+// Takes back the "tried today" mark a round wrote for one task. Used when the
+// failure was the environment, not the task: a browser that had no window yet
+// never ran a search or a dashboard visit, and burning the day's automatic
+// attempt on that would leave the work undone until tomorrow. Only this round's
+// own mark is withdrawn — an earlier round's real attempt today survives.
+export function revokeAttempt(runId: number, kind: TaskKind, today: string): Promise<void> {
+    return enqueue(async () => {
+        const attempts = (await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)) ?? {};
+        if (attempts[kind] !== today) return;
+        const attemptRuns = (await getStorageItem<TaskAttemptRuns>(ATTEMPT_RUNS_KEY, StorageValues.LOCAL)) ?? {};
+        if (attemptRuns[kind] !== runId) return;
+        delete attempts[kind];
+        delete attemptRuns[kind];
+        await setStorageItems({ [ATTEMPTS_KEY]: attempts, [ATTEMPT_RUNS_KEY]: attemptRuns }, StorageValues.LOCAL);
+    });
+}
+
 export async function readProgress(): Promise<RunProgress | null> {
     return await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL);
 }

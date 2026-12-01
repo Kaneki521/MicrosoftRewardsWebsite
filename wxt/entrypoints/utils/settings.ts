@@ -32,6 +32,12 @@ export const DEFAULTS = {
     // this says whether a round starts without the user pressing the button.
     // A new install keeps the old behaviour, which was "on whenever any task is".
     autoRunEnabled: true,
+    // Seconds to wait after an automatic trigger (browser startup, the six-hour
+    // check) before the first tab opens. A cold start can wake this worker before
+    // any window, tab or content script is ready, and opening a tab then ends the
+    // round with "No current window" — a failure that used to burn the day's
+    // attempt. 0 starts immediately.
+    autoRunDelay: 10,
 } as const;
 
 // Shortcut counts for the search-count field. They are not an account tier:
@@ -45,7 +51,7 @@ export function matchingSearchPreset(searches: number): SearchPreset | null {
     return (SEARCH_PRESETS as readonly number[]).includes(searches) ? searches as SearchPreset : null;
 }
 
-export type NumericSetting = 'searches' | 'timeout' | 'closeTime' | 'readDelay';
+export type NumericSetting = 'searches' | 'timeout' | 'closeTime' | 'readDelay' | 'autoRunDelay';
 
 // Inclusive integer bounds. 0 is a real timeout and a real close time: the
 // runner turns a 0s gap into about 1s, and treats a 0s close time as "close
@@ -57,6 +63,9 @@ export const SETTING_LIMITS: Record<NumericSetting, { min: number; max: number }
     timeout: { min: 0, max: 9999 },
     closeTime: { min: 0, max: 300 },
     readDelay: { min: 0, max: 600 },
+    // Long enough to cover a slow cold start, short enough that the six-hour
+    // check does not feel stalled.
+    autoRunDelay: { min: 0, max: 600 },
 };
 
 // Whole integers only. A blank field, a decimal and anything outside the range

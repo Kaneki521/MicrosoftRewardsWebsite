@@ -9,6 +9,7 @@ import { clearBadge, setSearchCountBadge } from '@/entrypoints/utils/browserActi
 import { DEFAULTS, clampSetting } from '@/entrypoints/utils/settings';
 import type { RunConfig } from '@/entrypoints/utils/runState';
 import { trackTab, untrackTab } from './tabCleanup';
+import { resolveWindowId, withWindowId } from './tabWindow';
 import { scheduleReadingStart } from './readRunner';
 import { claimStep, clearSearchGrants, currentRun, endRun, noteSearchDeadline, noteSearchTab, readConfig, readProgress, readSearchGrants, recordResult, revokeSearchGrants, writeProgress, writeProgressIfRunning, type TaskRunState } from './taskRun';
 
@@ -49,8 +50,8 @@ function parseSearchAlarm(name: string): { runId: number; step: number } | null 
 // Opens tab #1 immediately, then schedules the rest. The count, the gap and the
 // close time are the ones frozen into this round, not whatever the settings say
 // now — editing them mid-run applies to the next round.
-export async function startSearches(runId: number, config: RunConfig): Promise<void> {
-    await runSearchStep(runId, 1, config);
+export async function startSearches(runId: number, config: RunConfig, windowId?: number): Promise<void> {
+    await runSearchStep(runId, 1, config, windowId);
 }
 
 export async function handleAlarmStep(alarm: { name: string }): Promise<void> {
@@ -99,10 +100,10 @@ export async function handleAlarmStep(alarm: { name: string }): Promise<void> {
 // alarm — is settled on its own round through the same end step as every other
 // ending. Letting the rejection escape to the alarm caller left the result
 // `running` and the record blocking every later start.
-async function runSearchStep(runId: number, step: number, config: RunConfig): Promise<void> {
+async function runSearchStep(runId: number, step: number, config: RunConfig, windowId?: number): Promise<void> {
     if (!(await claimStep(runId, step, 'search'))) return;
     try {
-        await openSearchTab(runId, config.closeTime * 1000);
+        await openSearchTab(runId, config.closeTime * 1000, windowId);
         // Stop can land while the tab is being created. The tab itself cannot be
         // uncreated, but it is already registered for cleanup; this step must not
         // put the round back into "running" or arm another one.
@@ -304,12 +305,14 @@ async function recordProgress(runId: number, opened: number, total: number): Pro
 // when the user enabled "Open first result in search tabs"; manual Bing
 // searches (and tabs opened with the option off) lack the marker and are left
 // untouched.
-async function openSearchTab(runId: number, closeTimeMs: number): Promise<number | null> {
+async function openSearchTab(runId: number, closeTimeMs: number, windowId?: number): Promise<number | null> {
     if (!(await stillRunning(runId))) return null;
     const openFirstResult = await getStorageItem<boolean>('openFirstResult', StorageValues.SYNC);
     const query = buildSearchUrl(buildSearchQuery());
     const url = openFirstResult ? `${query}&marAuto=1` : query;
-    const tab = await browser.tabs.create({ url, active: false });
+    // 冷启动时可能还没有任何窗口，create 会抛 "No current window"；探测到窗口就
+    // 明确落进去，探测不到就按原来的方式创建。
+    const tab = await browser.tabs.create(withWindowId({ url, active: false }, await resolveWindowId(windowId)));
     const tabId = tab.id!;
     // The tab the marker was added to is the only one that will later ask to
     // leave the results page; naming it here is what lets the background say no

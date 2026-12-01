@@ -53,7 +53,9 @@ async function flushPendingWork(): Promise<void> {
 
 async function seed(values: Record<string, unknown>): Promise<void> {
   await setStorageItems(
-    { active: true, autoDaily: true, autoRunEnabled: true, searches: 5, timeout: 60, closeTime: 5, ...values },
+    // autoRunDelay 0: these tests drive the automatic paths themselves and must
+    // not wait out the cold-start buffer that exists for a real browser launch.
+    { active: true, autoDaily: true, autoRunEnabled: true, autoRunDelay: 0, searches: 5, timeout: 60, closeTime: 5, ...values },
     StorageValues.SYNC
   );
 }
@@ -285,6 +287,28 @@ describe('runRewards', () => {
       accepted: false,
       reason: '当前没有运行中的任务',
     });
+  });
+
+  // A cold start can wake this worker before any window exists, and opening a tab
+  // then fails with "No current window". That is the environment, not the task:
+  // the round must be refused before it records today's attempt, or the six-hour
+  // check skips the day and nothing runs until tomorrow.
+  it('refuses a round that has no window without recording today\'s attempt', async () => {
+    const urls = trackCreatedTabs();
+    vi.spyOn(fakeBrowser.windows, 'getAll').mockResolvedValue([]);
+    await seed({});
+
+    await expect(runRewards()).resolves.toEqual({
+      accepted: false,
+      reason: '浏览器还没有可用窗口，请打开一个窗口后重试',
+    });
+    await flushPendingWork();
+
+    expect(urls).toEqual([]);
+    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toBeUndefined();
+    // The record this round armed is gone again, so the next automatic check is
+    // not turned away with "已有任务运行中".
+    expect(await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL)).toBeUndefined();
   });
 });
 

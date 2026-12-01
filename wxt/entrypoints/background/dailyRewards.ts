@@ -1,6 +1,7 @@
 import { browser } from 'wxt/browser';
 import { getRndInteger } from '@/entrypoints/utils/helpers';
 import { trackTab, untrackTab } from './tabCleanup';
+import { resolveWindowId, withWindowId } from './tabWindow';
 import { currentRun, endRun, isRunStopping, noteDashboardStart, noteDashboardTab, recordResult, settleUnresolved } from './taskRun';
 import type { TaskKind, TaskResult, TaskStatus } from '@/entrypoints/utils/runState';
 import { DASHBOARD_MAX_LIFETIME_MS } from '@/entrypoints/utils/runState';
@@ -32,7 +33,7 @@ export interface DashboardJobs {
 // daily-set click opens a search in its own tab (auto-closed shortly after it
 // loads); if such a tab grabs focus we snap it back to the dashboard so it
 // stays rendered.
-export async function openDailyRewards(runId: number, jobs: DashboardJobs): Promise<void> {
+export async function openDailyRewards(runId: number, jobs: DashboardJobs, windowId?: number): Promise<void> {
     const previousActiveTabId = await getActiveTabId();
     if (await isRunStopping(runId)) {
         await closeOut(runId, startedKinds(jobs), undefined);
@@ -42,7 +43,11 @@ export async function openDailyRewards(runId: number, jobs: DashboardJobs): Prom
     // Record that the visit began before the tab exists, so a startup that
     // abandons this round in the gap does not treat daily/claim as never run.
     await noteDashboardStart(runId);
-    const tab = await browser.tabs.create({ url: 'https://rewards.bing.com/dashboard', active: true });
+    // 冷启动时可能还没有任何窗口，create 会抛 "No current window"；探测到窗口就
+    // 明确落进去，探测不到就按原来的方式创建。
+    const tab = await browser.tabs.create(
+        withWindowId({ url: 'https://rewards.bing.com/dashboard', active: true }, await resolveWindowId(windowId))
+    );
     const dashboardId = tab.id!;
     // A stop that arrived while the tab was being created cannot undo it. The tab
     // is still registered, and finish() — which stays armed — closes it.
