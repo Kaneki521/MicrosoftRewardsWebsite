@@ -9,9 +9,10 @@ import { clearBadge, setSearchCountBadge } from '@/entrypoints/utils/browserActi
 import { DEFAULTS, clampSetting } from '@/entrypoints/utils/settings';
 import type { RunConfig } from '@/entrypoints/utils/runState';
 import { trackTab, untrackTab } from './tabCleanup';
-import { resolveWindowId, withWindowId } from './tabWindow';
+import { NO_WINDOW_REASON, isWindowUnavailableError, resolveWindowId, withWindowId } from './tabWindow';
 import { scheduleReadingStart } from './readRunner';
-import { claimStep, clearSearchGrants, currentRun, endRun, noteSearchDeadline, noteSearchTab, readConfig, readProgress, readSearchGrants, recordResult, revokeSearchGrants, writeProgress, writeProgressIfRunning, type TaskRunState } from './taskRun';
+import { localDateId } from '@/entrypoints/utils/localDate';
+import { claimStep, clearSearchGrants, currentRun, endRun, noteSearchDeadline, noteSearchTab, readConfig, readProgress, readSearchGrants, recordResult, revokeAttempt, revokeSearchGrants, writeProgress, writeProgressIfRunning, type TaskRunState } from './taskRun';
 
 const ALARM_NAME = 'openTabAlarm';
 // A search tab closes `closeTime` after it finishes loading, so the durable
@@ -123,7 +124,16 @@ async function runSearchStep(runId: number, step: number, config: RunConfig, win
             await finishSearch(runId, { status: 'completed' });
         }
     } catch (error) {
-        await finishSearch(runId, { status: 'failed', reason: reasonOf(error) });
+        // 浏览器刚启动、还没有窗口时 create 会失败，这不是搜索本身的失败：只在
+        // 这一轮的第一次开标签时撤回"今日已尝试"，让当天后续的自动检查还能重跑。
+        // 已经开出搜索的轮次照旧保留尝试，那是我跑过一部分的真实记录。
+        if (step === 1 && isWindowUnavailableError(error)) {
+            await revokeAttempt(runId, 'search', localDateId()).catch(() => {});
+        }
+        await finishSearch(runId, {
+            status: 'failed',
+            reason: isWindowUnavailableError(error) ? NO_WINDOW_REASON : reasonOf(error),
+        });
     }
 }
 

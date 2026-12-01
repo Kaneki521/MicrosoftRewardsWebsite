@@ -291,24 +291,24 @@ describe('runRewards', () => {
 
   // A cold start can wake this worker before any window exists, and opening a tab
   // then fails with "No current window". That is the environment, not the task:
-  // the round must be refused before it records today's attempt, or the six-hour
-  // check skips the day and nothing runs until tomorrow.
-  it('refuses a round that has no window without recording today\'s attempt', async () => {
-    const urls = trackCreatedTabs();
+  // the attempt recorded before the tab opened has to be taken back, or the
+  // six-hour check skips the rest of the day and nothing runs until tomorrow.
+  it('takes back today\'s attempt when the browser has no window yet', async () => {
     vi.spyOn(fakeBrowser.windows, 'getAll').mockResolvedValue([]);
-    await seed({});
+    vi.spyOn(fakeBrowser.tabs, 'create').mockRejectedValue(new Error('No current window'));
+    await seed({ active: true, autoDaily: false, claimPoints: false });
 
-    await expect(runRewards()).resolves.toEqual({
-      accepted: false,
-      reason: '浏览器还没有可用窗口，请打开一个窗口后重试',
-    });
+    await expect(runRewards()).resolves.toEqual({ accepted: true });
     await flushPendingWork();
 
-    expect(urls).toEqual([]);
-    expect(await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)).toBeUndefined();
-    // The record this round armed is gone again, so the next automatic check is
-    // not turned away with "已有任务运行中".
-    expect(await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL)).toBeUndefined();
+    const attempts = (await getStorageItem<TaskAttempts>(ATTEMPTS_KEY, StorageValues.LOCAL)) ?? {};
+    expect(attempts.search).toBeUndefined();
+    const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+    expect(results?.search?.status).toBe('failed');
+    expect(results?.search?.reason).toBe('浏览器还没有可用窗口');
+    // The round is closed again, so the next automatic check is not turned away
+    // with "已有任务运行中".
+    expect(await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL)).toBeFalsy();
   });
 });
 
@@ -600,6 +600,24 @@ describe('handleDailyCheckAlarm', () => {
     await flushPendingWork();
 
     expect(urls).toEqual([]);
+  });
+
+  // The buffer exists for a real browser launch: the worker can wake before any
+  // window, tab or content script is ready. It must be honoured on the automatic
+  // path, and a setting of 0 must not delay it at all.
+  it('waits the configured delay before opening any tab', async () => {
+    const urls = trackCreatedTabs();
+    await seed({ autoRunDelay: 5 });
+
+    const running = handleDailyCheckAlarm({ name: 'dailyCheck' });
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(urls).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await running;
+    await flushPendingWork();
+
+    expect(urls).toContain(DASHBOARD_URL);
   });
 
   // This is the case a browser session that spans midnight without a restart

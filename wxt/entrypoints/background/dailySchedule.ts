@@ -107,22 +107,11 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
     const run = await beginRun(pending, plan.config);
     if (!run.started) return { accepted: false, reason: '已有任务运行中' };
 
-    // 浏览器刚启动时，worker 可能先于第一个窗口就绪被唤醒。没有窗口时 tabs.create
-    // 会抛 "No current window"，这一轮就以失败收场；如果这时候已经写下了
-    // "今日已尝试"，六小时后的检查会跳过，当天的任务就彻底做不成了。
-    //
-    // 只读类任务不开标签，不受这条限制。窗口探测本身拿不到答案（个别环境没有
-    // windows API）时不替用户判定，按原来的方式创建标签，让 create 自己报错。
-    const needsWindow = pending.some((kind) => kind !== 'read');
-    const probe = needsWindow ? await probeNormalWindow() : { known: false as const };
-    if (probe.known && probe.windowId == null) {
-        // 这一轮什么都没做：不记尝试，把刚建起来的轮次记录也收掉，让当天后续的
-        // 自动检查可以重跑。
-        await settleUnresolved(run.id, pending, { status: 'failed', reason: NO_WINDOW_REASON }).catch(() => {});
-        await stopSearches().catch(() => {});
-        for (const kind of pending) await endRun(run.id, kind).catch(() => {});
-        return { accepted: false, reason: `${NO_WINDOW_REASON}，请打开一个窗口后重试` };
-    }
+    // 浏览器刚启动时，worker 可能先于第一个窗口就绪被唤醒。探测到普通窗口就把
+    // 新标签明确落进去；探测不到（或没有 windows API）就按原来的方式创建，让
+    // create 自己报错 —— 真正的"没有窗口"由它发现，再按下方的环境问题处理，
+    // 免得凭一次探测就否掉整轮。
+    const probe = await probeNormalWindow();
     const windowId = probe.known ? probe.windowId : undefined;
 
     // Record the attempt before any tab opens. A crash after this point still
@@ -166,13 +155,7 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
         try {
             await startSearches(run.id, plan.config, windowId);
         } catch (error) {
-            // 环境问题（没有窗口）撤回本轮记下的尝试并换个说法；搜索本身失败时
-            // "今日已尝试"照旧保留，和以前一样。
-            if (isWindowUnavailableError(error)) await revokeAttempt(run.id, 'search', today).catch(() => {});
-            await finishSearch(run.id, {
-                status: 'failed',
-                reason: isWindowUnavailableError(error) ? NO_WINDOW_REASON : reasonOf(error),
-            });
+            await finishSearch(run.id, { status: 'failed', reason: reasonOf(error) });
         }
     }
     if (pending.includes('read')) {
