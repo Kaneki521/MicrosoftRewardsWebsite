@@ -6,25 +6,30 @@ import { READ_PROGRESS_KEY, type ReadRunProgress } from '@/entrypoints/utils/rea
 
 export interface ReadProgressView {
     isLoaded: boolean;
+    // 这条记录属于哪一轮。记录是全局的，结果行要靠它对上自己那一轮的次数。
+    runId: number | null;
     isReading: boolean;
-    // Server progress when the round started plus the submissions confirmed in
-    // this round. Never points: a submission can still be rejected upstream.
+    // 本轮已确认的提交次数（不是积分）。上限是单轮提交次数，不是积分目标。
     completed: number;
     target: number;
     max: number;
+    // 最近一次读到的服务端积分进度，用来在结果行显示“服务器 X/Y”。
+    progress: number;
 }
 
-const INITIAL: ReadProgressView = { isLoaded: false, isReading: false, completed: 0, target: 0, max: 0 };
+const INITIAL: ReadProgressView = { isLoaded: false, runId: null, isReading: false, completed: 0, target: 0, max: 0, progress: 0 };
 
 function toView(progress: ReadRunProgress | null): ReadProgressView {
     if (!progress) return { ...INITIAL, isLoaded: true };
-    const completed = Math.max(0, (Number(progress.baseline) || 0) + (Number(progress.submitted) || 0));
     return {
         isLoaded: true,
+        runId: Number.isFinite(Number(progress.runId)) ? Number(progress.runId) : null,
         isReading: Boolean(progress.isReading),
-        completed,
+        // 只数提交次数：把 baseline（积分）加进来会让进度条把 3 分显示成 3 次提交。
+        completed: Math.max(0, Number(progress.submitted) || 0),
         target: Math.max(0, Number(progress.target) || 0),
         max: Math.max(0, Number(progress.max) || 0),
+        progress: Math.max(0, Number(progress.current) || 0),
     };
 }
 

@@ -8,9 +8,12 @@ import {
     isReadAlarm,
     isReadStartAlarm,
     nextReadDelayMs,
+    normalizedProgress,
     parseReadAlarm,
     parseReadStartAlarm,
+    promotionCountOf,
     readAlarmName,
+    readOffersFromMe,
     readStartAlarmName,
     readTargetFor,
     readTaskFromMe,
@@ -69,10 +72,69 @@ describe('readTaskFromMe', () => {
         expect(readTaskFromMe(payload)).toEqual({ progress: 4, max: 11 });
     });
 
+    it('同一个 offerid 出现多条时仍只取第一条，但全部都留在快照里', () => {
+        // 判定用第一条，所以“第一条是跨日残留的满值”会让整轮跳过；快照要能
+        // 看清到底有几条、各条是多少，否则这类跳过无从排查。
+        const payload = {
+            response: {
+                promotions: [
+                    { attributes: { offerid: 'ENUS_readarticle3_30points', progress: 30, max: 30, title: '阅读' } },
+                    { attributes: { offerid: 'ENUS_readarticle3_30points', progress: 6, max: 30 } },
+                    { attributes: { offerid: 'other', progress: 1, max: 2 } },
+                ],
+            },
+        };
+        const offers = readOffersFromMe(payload);
+        expect(offers).toHaveLength(2);
+        expect(offers[0]).toMatchObject({ progress: 30, max: 30 });
+        expect(offers[1]).toMatchObject({ progress: 6, max: 30 });
+        expect(offers[0]?.attributes.title).toBe('阅读');
+        expect(promotionCountOf(payload)).toBe(3);
+        expect(readTaskFromMe(payload)).toEqual({ progress: 30, max: 30 });
+    });
+
+    it('属性只保留标量，长文本截断', () => {
+        const payload = {
+            response: {
+                promotions: [{
+                    attributes: {
+                        offerid: 'ENUS_readarticle3_30points',
+                        progress: 1,
+                        max: 30,
+                        nested: { secret: 'x' },
+                        long: 'a'.repeat(500),
+                        ok: true,
+                    },
+                }],
+            },
+        };
+        const [entry] = readOffersFromMe(payload);
+        expect(entry?.attributes).not.toHaveProperty('nested');
+        expect((entry?.attributes.long as string)).toHaveLength(200);
+        expect(entry?.attributes.ok).toBe(true);
+    });
+
     it('没有该 offer 或结构不认识时返回 null', () => {
         expect(readTaskFromMe({ response: { promotions: [] } })).toBeNull();
         expect(readTaskFromMe({ response: {} })).toBeNull();
         expect(readTaskFromMe(null)).toBeNull();
+        expect(readOffersFromMe(null)).toEqual([]);
+    });
+});
+
+describe('normalizedProgress', () => {
+    it('旧记录缺 current/stale 时补 0，判定不会读到 undefined', () => {
+        const old = {
+            runId: 7,
+            baseline: 30,
+            max: 30,
+            target: 11,
+            submitted: 0,
+            claimed: 0,
+            isReading: false,
+        };
+        expect(normalizedProgress(old as never)).toMatchObject({ current: 0, stale: 0, baseline: 30 });
+        expect(normalizedProgress(null)).toBeNull();
     });
 });
 

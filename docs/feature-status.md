@@ -2,14 +2,14 @@
 
 > 本表描述**现行**扩展（`wxt/`，Chrome MV3 / Firefox MV2 同源构建）与移动端的实际状态，随交付更新。`docs/ecc/` 下的各篇是 WXT 迁移前的历史设计记录，其表内说法以本篇为准。使用说明见仓库根目录 [README.md](../README.md)。
 >
-> 状态记录日期：2026-11-26 · 扩展版本 3.1.6。
+> 状态记录日期：2026-12-05 · 扩展版本 3.1.7。
 
 ## 验证基线
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
 | 类型检查 | ✅ 通过 | `npm --prefix wxt run compile`（tsc --noEmit）。 |
-| 扩展单元测试 | ✅ 通过 | `npm --prefix wxt run test`（Vitest，2026-11-26 为 28 个文件 339 项，覆盖后台任务、调度、识别、阅读任务、弹窗与工具函数；测试文件只放在 `entrypoints/` 子目录，避免被 wxt 当作入口）。 |
+| 扩展单元测试 | ✅ 通过 | `npm --prefix wxt run test`（Vitest，2026-12-05 为 28 个文件 357 项，覆盖后台任务、调度、识别、阅读任务、弹窗与工具函数；测试文件只放在 `entrypoints/` 子目录，避免被 wxt 当作入口）。 |
 | 发布脚本夹具测试 | ✅ 通过 | 仓库根 `bash .github/scripts/publish-release.test.sh` 与 `publish-cws.test.sh`，全程用桩，不访问真实发布端点；CI 的扩展作业也会执行。 |
 | CI（`ci.yml`） | ✅ 扩展作业阻塞 / ✅ 移动作业阻塞 | 扩展作业**仅在 pull request 触发**，执行夹具测试 + compile + test + 双端 build；master 推送由 `build.yml` 验证（夹具测试 + compile + test + 双端打包），`ci.yml` 绿不代表 master 检查通过。移动作业 2026-11-08 起已移除 `continue-on-error` 转为阻塞：`flutter analyze` 零问题、`flutter test` 13 项通过（以步骤级日志核实）。 |
 | 真实浏览器验收 | ⚠️ 部分未做 | 弹窗保存提示、停止/重试真机流程、后台与电脑休眠唤醒、125%/150% 缩放与键盘可达性尚未完成实机验收；真实 Rewards 账号的页面兼容性与积分到账未验证。明细见 README「已知问题与验证范围」。 |
@@ -20,15 +20,15 @@
 | --- | --- | --- |
 | 一键执行搜索 / 每日活动 / 领取积分，可任意组合 | ✅ | `background/`、`utils/` 单测；轮次冻结配置（`runState.ts`）。 |
 | 停止本轮（含延迟导航与页面归属判定） | ✅ | `background/taskRun.test.ts`、`utils/oncePerPageRun` 相关单测；真机验收未做。 |
-| 单项重试，保留其他任务的最近结果并标注轮次/时间 | ✅ | `background/taskRun.test.ts`、`popup/App.test.tsx`（最近结果与轮次标注）。 |
+| 单项重试，保留其他任务的最近结果并标注轮次/时间 | ✅ | `background/taskRun.test.ts`、`popup/App.test.tsx`（最近结果与轮次标注）；阅读行的「已完成」也保留探测重试入口（提交一次并重读进度）。 |
 | 结果模型带 `runId`/`at`/结构化 `cause`/`recognizerVersion` | ✅ | `utils/runState.ts` 与 `utils/rewardsRecognition.test.ts`；识别器当前版本 v1，cause 为封闭枚举。 |
 | 每日活动 / 领取识别（未登录、无待领取、结构未知等判读） | ✅ 代码内样本 | 两类夹具来源不同：真实脱敏样本仅覆盖**未登录页**（`utils/fixtures/rewards-signed-out.html`）；每日活动网格与领取弹层用**测试中构造的合成 DOM**（`utils/rewardsRecognition.test.ts`、`utils/claimFlow.test.ts`），登录后页面的识别证据以合成夹具为准，未经真实页面验证；页面改版后需补样本。 |
 | 设置读写门控（读取失败禁改、保存中不接受启动、失败可重试） | ✅ | `hooks/useStorage`、`popup/App.test.tsx`；真实浏览器保存提示未核对。 |
 | 每日自动执行（启动检查 + 约 6 小时闹钟 + 当日去重） | ✅ | `background/dailySchedule.test.ts`。 |
 | 启动竞态收尾（不误杀启动中开始的轮次） | ✅ | `background/dailySchedule.test.ts`、`background/taskRun.test.ts`；只放弃工作线程启动前存在的轮次。 |
 | 未开始任务回滚当天尝试并显示「未执行」 | ✅ | `background/taskRun.test.ts`、`popup/status.test.ts`；搜索/看板/阅读各有“已开始”证据，零工作量轮次不再占用当天自动机会。 |
-| 阅读任务（OAuth 授权 + 搜索结束等待后后台分步提交，单轮上限 11 次） | ✅ 代码内 / ⚠️ 未实机 | `background/readRunner.test.ts`、`background/readApi.test.ts`、`utils/readTask.test.ts`；令牌只写 local、401 刷新一次、搜索结束后的可调等待、步骤去重与中断收尾有测试；真实账号的授权与积分到账未验证。 |
-| 脱敏诊断导出（预览后本地下载 JSON） | ✅ | `popup/diagnostics.test.ts`（白名单字段、敏感内容不导出）、`popup/App.test.tsx`（入口在高级设置、预览即导出内容）。字段：扩展版本、浏览器 User-Agent（含操作系统版本等环境信息）、轮次与调度时间、任务状态、结构化原因、识别器版本。 |
+| 阅读任务（OAuth 授权 + 搜索结束等待后后台分步提交，单轮上限 11 次） | ✅ 代码内 / ⚠️ 未实机 | `background/readRunner.test.ts`、`background/readApi.test.ts`、`utils/readTask.test.ts`；令牌只写 local、401 刷新一次、搜索结束后的可调等待、步骤去重与中断收尾有测试；完成只看服务器积分进度（一步一读），单轮 11 次只是提交上限；服务器报满时先做一次探测提交分辨跨日残留。真实账号的授权与积分到账未验证。 |
+| 脱敏诊断导出（预览后本地下载 JSON） | ✅ | `popup/diagnostics.test.ts`（白名单字段、敏感内容不导出）、`popup/App.test.tsx`（入口在高级设置、预览即导出内容）。字段：扩展版本、浏览器 User-Agent（含操作系统版本等环境信息）、轮次与调度时间、任务状态、结构化原因、识别器版本，以及阅读本轮提交次数/服务器进度与 `/dapi/me` 里命中阅读 offer 的全部记录（属性只含标量，链接替换为占位符）。 |
 
 ## 发布管线
 

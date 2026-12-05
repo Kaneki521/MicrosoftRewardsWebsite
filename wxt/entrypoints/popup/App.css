@@ -152,6 +152,18 @@ button, input, select {
     border-color: var(--border-control);
 }
 
+/* 阅读行的重试入口带文字：只画图标的按钮放在“已完成流程”旁边不显眼。 */
+.task-retry--text {
+    width: auto;
+    padding: 0 var(--space-8);
+    gap: var(--space-4);
+}
+
+.task-retry-text {
+    font-size: var(--font-12);
+    line-height: 1;
+}
+
 .card {
     padding: var(--space-16);
     background: var(--surface);

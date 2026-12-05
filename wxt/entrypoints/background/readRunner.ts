@@ -17,6 +17,7 @@ import {
     isReadAlarm,
     isReadStartAlarm,
     nextReadDelayMs,
+    normalizedProgress,
     parseReadAlarm,
     parseReadStartAlarm,
     readAlarmName,
@@ -35,6 +36,8 @@ import { RESULTS_KEY, type TaskResult, type TaskResults } from '@/entrypoints/ut
 const ALARM_MIN_DELAY_MS = 30000;
 // 报警迟到多久仍算 "正常等待"。超过这个余量的轮次由 tabCleanup 判为中断。
 const STEP_WAKE_ALLOWANCE_MS = 120000;
+// 连续多少次提交后服务端进度没有推进就停止空转（正常每步都有 3 分左右进账）。
+const STALE_LIMIT = 2;
 
 type FinishResult = Pick<TaskResult, 'status' | 'reason'> & {
     status: 'completed' | 'cancelled' | 'failed' | 'unconfirmed';
@@ -45,7 +48,7 @@ let shortStepTimer: ReturnType<typeof setTimeout> | undefined;
 let startTimer: ReturnType<typeof setTimeout> | undefined;
 
 async function readProgress(): Promise<ReadRunProgress | null> {
-    return await getStorageItem<ReadRunProgress>(READ_PROGRESS_KEY, StorageValues.LOCAL);
+    return normalizedProgress(await getStorageItem<ReadRunProgress>(READ_PROGRESS_KEY, StorageValues.LOCAL));
 }
 
 async function writeProgress(progress: ReadRunProgress | null): Promise<void> {
@@ -88,6 +91,15 @@ function markSubmitted(runId: number, step: number): Promise<ReadRunProgress | n
 async function readRunLive(runId: number): Promise<boolean> {
     const run = await currentRun();
     return run?.id === runId && run.phase === 'running' && Boolean(run.read);
+}
+
+// 读进度失败不该结束整轮：留给下一步再读，真正的结论写在收尾原因里。
+async function readTaskQuietly(): Promise<ReadTaskInfo | null> {
+    try {
+        return await getReadTask();
+    } catch {
+        return null;
+    }
 }
 
 function clearShortTimer(): void {
@@ -165,7 +177,7 @@ export async function handleReadStartAlarm(alarm: { name: string }): Promise<voi
     }
 }
 
-// 一轮的入口。先读一次服务器进度，再决定是直接完成、报告不可执行，还是开始提交。
+// 一轮的入口。先读一次服务器进度，再决定是探测已满值、报告不可执行，还是开始提交。
 export async function startReading(runId: number): Promise<void> {
     try {
         // 起跑定时器与兜底报警可能同时到达；已经开跑就不再重复读任务。
@@ -193,24 +205,13 @@ export async function startReading(runId: number): Promise<void> {
         }
 
         const target = readTargetFor(task.max);
-        if (target === 0) {
+        if (target === 0 || task.max === 0) {
             await finishRead(runId, { status: 'failed', reason: '阅读任务上限未知，本轮未提交' });
             return;
         }
 
-        if (task.progress >= target) {
-            await writeProgress({ runId, baseline: task.progress, max: task.max, target, submitted: 0, claimed: 0, isReading: false });
-            // The offer may already be finished, or only the extension's own
-            // 11-submission ceiling may have been reached. Check completion
-            // first: when the server says 30/30, "已达单轮上限 11 次：30/30"
-            // reads as if work was skipped.
-            const reason = task.progress >= task.max
-                ? `阅读任务已完成：${task.progress}/${task.max}`
-                : `已达单轮上限 ${READ_MAX_SUBMISSIONS} 次：${task.progress}/${task.max}`;
-            await finishRead(runId, { status: 'completed', reason });
-            return;
-        }
-
+        // baseline/current 是服务端积分进度，submitted 是本轮提交次数。两者单位
+        // 不同：submitted 只受 target（单轮提交上限）约束，绝不与积分相加比较。
         await writeProgress({
             runId,
             baseline: task.progress,
@@ -219,13 +220,78 @@ export async function startReading(runId: number): Promise<void> {
             submitted: 0,
             claimed: 0,
             isReading: true,
+            current: task.progress,
+            stale: 0,
         });
         // 第一步之前也记一个期限：worker 恰好在读任务与第一步之间被回收时，
         // 巡检仍能结束这一轮，而不是让 run 记录一直挡住后续启动。
         await noteReadDeadline(runId, Date.now() + ALARM_MIN_DELAY_MS + STEP_WAKE_ALLOWANCE_MS);
+
+        // 服务端报满不等于今天已经读过：跨日残留的满值会让整轮不执行。
+        // 先用一次探测提交分辨真假，再决定收尾还是继续。
+        if (task.progress >= task.max) {
+            await probeFinishedOffer(runId);
+            return;
+        }
+
         await runReadStep(runId, 1);
     } catch (error) {
         await finishRead(runId, { status: 'failed', reason: reasonOf(error) });
+    }
+}
+
+// 服务端已经报满时的一次探测：提交一次，再读进度。
+// - 进度仍在满值：满值属实（今天确实完成了），按已完成收尾；
+// - 进度掉到 max 以下：之前那个满值是残留，接着把这一轮跑完；
+// - 读不到进度、或提交被拒：无法分辨，按“结果待确认”收尾，结果行会给重试入口。
+// 已满的 offer 不会因为这次提交多拿积分，代价只是一次请求。
+async function probeFinishedOffer(runId: number): Promise<void> {
+    const before = await readProgress();
+    if (!before || before.runId !== runId || !before.isReading) return;
+    if (!(await claimReadStep(runId, 1))) return;
+    if (!(await readRunLive(runId))) return;
+
+    try {
+        await submitReadActivity();
+    } catch (error) {
+        await finishRead(runId, {
+            status: 'unconfirmed',
+            reason: `服务器显示已满 ${before.current}/${before.max}，探测提交被拒：${reasonOf(error)}`,
+        });
+        return;
+    }
+
+    const state = await markSubmitted(runId, 1);
+    if (!state) return;
+    const confirmed = await readTaskQuietly();
+    if (!confirmed) {
+        await finishRead(runId, {
+            status: 'unconfirmed',
+            reason: `服务器显示已满 ${before.current}/${before.max}，探测提交后未能读取进度（本轮提交 1 次）`,
+        });
+        return;
+    }
+
+    const next = await applyServerProgress(state, confirmed);
+    if (next.max > 0 && next.current >= next.max) {
+        await finishRead(runId, {
+            status: 'completed',
+            reason: `阅读任务已完成：${next.current}/${next.max}（本轮仅探测提交 1 次）`,
+        });
+        return;
+    }
+
+    // 满值是残留：刚才那次提交把真实的当天进度推上去了，从第 2 步继续。
+    if (next.submitted >= next.target) {
+        await completeReading(runId, next);
+        return;
+    }
+    if (!(await readRunLive(runId))) return;
+
+    try {
+        await scheduleNextStep(runId, 2);
+    } catch {
+        await finishRead(runId, { status: 'failed', reason: '未能安排下一次阅读提交' });
     }
 }
 
@@ -243,8 +309,27 @@ async function runReadStep(runId: number, step: number): Promise<void> {
     const state = await markSubmitted(runId, step);
     if (!state) return;
 
-    if (state.baseline + state.submitted >= state.target) {
-        await completeReading(runId, state);
+    // 每步之后重读服务端进度：提交成功只说明请求发出，进度才是结果。
+    const confirmed = await readTaskQuietly();
+    const next = confirmed ? await applyServerProgress(state, confirmed) : state;
+
+    if (next.max > 0 && next.current >= next.max) {
+        await finishRead(runId, {
+            status: 'completed',
+            reason: `阅读任务已完成：${next.current}/${next.max}（本轮提交 ${next.submitted} 次）`,
+        });
+        return;
+    }
+    // 满额提交却一动不动：不再空转到上限，按“结果待确认”收尾并给出重试入口。
+    if (next.stale >= STALE_LIMIT) {
+        await finishRead(runId, {
+            status: 'unconfirmed',
+            reason: `已提交 ${next.submitted} 次，服务器进度停在 ${next.current}/${next.max}`,
+        });
+        return;
+    }
+    if (next.submitted >= next.target) {
+        await completeReading(runId, next);
         return;
     }
     if (!(await readRunLive(runId))) return;
@@ -256,33 +341,45 @@ async function runReadStep(runId: number, step: number): Promise<void> {
     }
 }
 
-// 达到本轮目标后再读一次服务器进度，用真实进度写结果，而不是把 "提交成功"
-// 当成 "已到账"。接口读不到时保留已完成流程的结论，并在原因里说明。
-async function completeReading(runId: number, state: ReadRunProgress): Promise<void> {
-    let confirmed: ReadTaskInfo | null = null;
-    try {
-        confirmed = await getReadTask();
-    } catch {
-        confirmed = null;
-    }
+// 把刚读到的服务端进度写进本轮记录，并统计连续几次提交没有推进。
+async function applyServerProgress(state: ReadRunProgress, confirmed: ReadTaskInfo): Promise<ReadRunProgress> {
+    const max = confirmed.max > 0 ? confirmed.max : state.max;
+    const next: ReadRunProgress = {
+        ...state,
+        max,
+        current: confirmed.progress,
+        stale: confirmed.progress > state.current ? 0 : state.stale + 1,
+    };
+    await writeProgress(next);
+    return next;
+}
 
+// 提交次数到上限但进度仍未满：再读一次服务器进度，用真实进度写结果，
+// 而不是把 “提交成功” 当成 “已到账”。上限不等于完成，这里不再报 “已完成”。
+async function completeReading(runId: number, state: ReadRunProgress): Promise<void> {
+    const confirmed = await readTaskQuietly();
     const submitted = state.submitted;
     const capped = state.target < state.max;
     const capNote = capped ? `（单轮上限 ${READ_MAX_SUBMISSIONS} 次）` : '';
 
     if (confirmed) {
-        const done = confirmed.max > 0 && confirmed.progress >= confirmed.max;
-        const reason = done
-            ? `阅读任务已完成：${confirmed.progress}/${confirmed.max}`
-            : `已提交 ${submitted} 次，服务器进度 ${confirmed.progress}/${confirmed.max}${capNote}`;
-        // 提交过但服务器进度没有完全跟上：流程走完了，结果仍需确认。
-        const status = done || confirmed.progress >= state.target ? 'completed' : 'unconfirmed';
-        await finishRead(runId, { status, reason });
+        const next = await applyServerProgress(state, confirmed);
+        if (next.max > 0 && next.current >= next.max) {
+            await finishRead(runId, {
+                status: 'completed',
+                reason: `阅读任务已完成：${next.current}/${next.max}（本轮提交 ${submitted} 次）`,
+            });
+            return;
+        }
+        await finishRead(runId, {
+            status: 'unconfirmed',
+            reason: `已提交 ${submitted} 次${capNote}，服务器进度 ${next.current}/${next.max}`,
+        });
         return;
     }
 
     await finishRead(runId, {
-        status: 'completed',
+        status: 'unconfirmed',
         reason: `已提交 ${submitted} 次${capNote}，未能再次读取服务器进度`,
     });
 }

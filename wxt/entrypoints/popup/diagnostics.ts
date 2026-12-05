@@ -1,4 +1,5 @@
 import { RECOGNIZER_VERSION, RECOGNITION_CAUSES } from '@/entrypoints/utils/rewardsRecognition';
+import type { ReadOfferSnapshot, ReadRunProgress } from '@/entrypoints/utils/readTask';
 import { TASK_KINDS, type RunProgress, type TaskResult, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
 
 // A11 脱敏诊断。导出不是存储对象的拷贝，而是白名单字段的重新构造：
@@ -18,6 +19,12 @@ export interface DiagnosticInput {
     nextCheckAt: number | null;
     // 本地 dailyCheckScheduledAt 的值：后台最后一次创建或清除闹钟的时刻。
     scheduleNotedAt: number | null;
+    // 本轮阅读的提交记录。阅读不打开页面，结果的“已提交几次、服务器多少分”
+    // 只能从这条记录看清，所以它进导出。
+    readProgress?: ReadRunProgress | null;
+    // 最近一次 /dapi/me 里命中阅读 offer 的原始解读：同一 offerid 出现多条时
+    // 判定只用第一条，条数与各条进度是排查“跳过”的关键证据。
+    readOffers?: ReadOfferSnapshot | null;
 }
 
 export interface DiagnosticTaskResult {
@@ -47,6 +54,41 @@ export interface DiagnosticReport {
     run: DiagnosticRun | null;
     results: Partial<Record<string, DiagnosticTaskResult>>;
     schedule: { nextCheckAt: string | null; notedAt: string | null };
+    // 本轮阅读的提交次数（submitted/target）与服务器积分进度（current/max）。
+    read: DiagnosticReadProgress | null;
+    // /dapi/me 里命中阅读 offer 的全部记录（最近一次读取的快照）。
+    readOffers: DiagnosticReadOffers | null;
+}
+
+export interface DiagnosticReadProgress {
+    runId: number | null;
+    // 积分：起跑时服务器报的进度、上限、最后一次读到的进度。
+    baseline: number;
+    max: number;
+    current: number;
+    // 提交次数：本轮已提交、已认领的步骤、单轮上限。
+    submitted: number;
+    claimed: number;
+    target: number;
+    // 连续未推进的次数与“正在提交”标记。
+    stale: number;
+    isReading: boolean;
+}
+
+export interface DiagnosticReadOffer {
+    // 命中记录里的 offerid（协议常量），属性只保留标量、长文本截断。
+    offerid: string;
+    progress: number;
+    max: number;
+    attributes: Record<string, string | number | boolean>;
+}
+
+export interface DiagnosticReadOffers {
+    at: string | null;
+    // 响应里 promotions 的总条数与命中该 offerid 的条数。
+    promotionCount: number;
+    matched: number;
+    offers: DiagnosticReadOffer[];
 }
 
 const CAUSE_SET: ReadonlySet<string> = new Set(RECOGNITION_CAUSES);
@@ -73,6 +115,68 @@ function taskResult(row: TaskResult | undefined): DiagnosticTaskResult | undefin
     if (num(row.at) != null) picked.at = iso(row.at) ?? undefined;
     if (num(row.runId) != null) picked.runId = row.runId;
     return picked;
+}
+
+// 阅读记录的属性只导出标量：这一层的白名单和 readTask 里的解析各自独立，
+// 存储被污染时也不会把对象或长文本原样带进导出文件。字符串里的链接一律
+// 替换成占位符——活动的 description 可能带查询参数的 URL，导出不承诺脱敏它。
+const READ_ATTRIBUTE_TEXT_LIMIT = 200;
+
+function attributeText(value: string): string {
+    return value.replace(/https?:\/\/\S+/gi, '[link]').slice(0, READ_ATTRIBUTE_TEXT_LIMIT);
+}
+
+function readAttributes(value: unknown): Record<string, string | number | boolean> {
+    const picked: Record<string, string | number | boolean> = {};
+    if (value == null || typeof value !== 'object' || Array.isArray(value)) return picked;
+    for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof raw === 'number' && Number.isFinite(raw)) picked[key.slice(0, 64)] = raw;
+        else if (typeof raw === 'boolean') picked[key.slice(0, 64)] = raw;
+        else if (typeof raw === 'string') picked[key.slice(0, 64)] = attributeText(raw);
+    }
+    return picked;
+}
+
+function count(value: unknown): number {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function readProgressOf(progress: ReadRunProgress | null | undefined): DiagnosticReadProgress | null {
+    if (progress == null || typeof progress !== 'object') return null;
+    return {
+        runId: num(progress.runId) ?? null,
+        baseline: count(progress.baseline),
+        max: count(progress.max),
+        current: count(progress.current),
+        submitted: count(progress.submitted),
+        claimed: count(progress.claimed),
+        target: count(progress.target),
+        stale: count(progress.stale),
+        isReading: flag(progress.isReading),
+    };
+}
+
+function readOffersOf(snapshot: ReadOfferSnapshot | null | undefined): DiagnosticReadOffers | null {
+    if (snapshot == null || typeof snapshot !== 'object') return null;
+    const offers: DiagnosticReadOffer[] = [];
+    if (Array.isArray(snapshot.offers)) {
+        for (const entry of snapshot.offers) {
+            if (entry == null || typeof entry !== 'object') continue;
+            offers.push({
+                offerid: typeof entry.offerid === 'string' ? entry.offerid.slice(0, 64) : '',
+                progress: count(entry.progress),
+                max: count(entry.max),
+                attributes: readAttributes(entry.attributes),
+            });
+        }
+    }
+    return {
+        at: iso(snapshot.at),
+        promotionCount: count(snapshot.promotionCount),
+        matched: count(snapshot.matched),
+        offers,
+    };
 }
 
 export function buildDiagnosticReport(input: DiagnosticInput): DiagnosticReport {
@@ -108,6 +212,8 @@ export function buildDiagnosticReport(input: DiagnosticInput): DiagnosticReport 
             nextCheckAt: iso(input.nextCheckAt),
             notedAt: iso(input.scheduleNotedAt),
         },
+        read: readProgressOf(input.readProgress),
+        readOffers: readOffersOf(input.readOffers),
     };
 }
 

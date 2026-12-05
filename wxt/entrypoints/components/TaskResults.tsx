@@ -127,14 +127,26 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
     // The row's retry button is held while its receipt is in flight, so a
     // double click sends one command instead of a second one to be refused.
     const [pending, setPending] = useState(false);
-    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled' || result.status === 'not-started');
+    // 阅读的“已完成”可能是服务器报的满值（跨日残留或别处已完成），本扩展分辨
+    // 不了，所以给一个探测/强制重试入口：点一下会真的提交一次并重读进度。
+    const probeRetry = kind === 'read' && result.status === 'completed';
+    const readKind = kind === 'read';
+    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled' || result.status === 'not-started' || probeRetry);
     // The gate is checked in the handler as well as on the button: a click can
     // be dispatched around the disabled attribute.
     const retryBlocked = pending || settingsNotReady;
+    const retryLabel = probeRetry ? '重新核对阅读任务（会提交一次探测）' : `重试${LABELS[kind]}`;
     const tone = TONE[result.status];
     // 阅读任务在结果行里多两种中间态：等待起跑与正在提交。两者都属于
     // “进行中”，但用户需要知道它是在等搜索，还是已经在提交。
     const readLive = kind === 'read' && result.status === 'running';
+    // 收尾后的阅读行同样要给出“实提交几次、服务器几分”：提交次数上限 11
+    // 不代表得分，只看“已完成流程”容易把 11 次读成 30 分。记录是全局的，
+    // 只有属于这条结果的轮次（runId 相同）才配对，避免贴上别轮次数。
+    const settledReadCounts = kind === 'read' && !readLive && readProgress && readProgress.max > 0
+        && readProgress.runId != null && readProgress.runId === result.runId
+        ? `本轮提交 ${readProgress.completed} 次 · 服务器进度 ${readProgress.progress}/${readProgress.max}`
+        : null;
     const readActive = readLive && readProgress?.isReading === true;
     const readWaiting = readLive && !readActive;
     const displayTone: Tone = readWaiting ? 'idle' : tone;
@@ -168,8 +180,19 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
                     <span className="task-actions">
                         <span className={`task-status task-status--${result.status === 'failed' ? 'error' : displayTone}`}>{statusLabel}</span>
                         {canRetry && (
-                            <button type="button" className="task-retry" onClick={retryTask} disabled={retryBlocked} aria-disabled={retryBlocked} aria-label={`重试${LABELS[kind]}`}>
+                            <button
+                                type="button"
+                                className={readKind ? 'task-retry task-retry--text' : 'task-retry'}
+                                onClick={retryTask}
+                                disabled={retryBlocked}
+                                aria-disabled={retryBlocked}
+                                aria-label={retryLabel}
+                                title={retryLabel}
+                            >
                                 <Icon name="rotate-ccw" />
+                                {/* 阅读的重试是个新入口，只画一个 ↺ 图标在“已完成流程”
+                                    旁边几乎不会被发现，所以这一行带文字。 */}
+                                {readKind && <span className="task-retry-text">{probeRetry ? '核对' : '重试'}</span>}
                             </button>
                         )}
                         {needsManualEntry && (
@@ -184,6 +207,14 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
                         <ReadProgressBar completed={readProgress.completed} total={readProgress.target} />
                     </div>
                 )}
+                {/* 提交次数与积分进度是两回事：进度条数的是提交，这里给出服务器
+                    实际报的积分进度，避免“已提交 11 次”被读成“已得分”。 */}
+                {readActive && readProgress && readProgress.max > 0 && (
+                    <p className="task-meta">
+                        服务器进度 {readProgress.progress}/{readProgress.max}
+                    </p>
+                )}
+                {settledReadCounts && <p className="task-meta">{settledReadCounts}</p>}
                 {readWaiting && (
                     <p className="task-meta">
                         {readWaitingForSearch

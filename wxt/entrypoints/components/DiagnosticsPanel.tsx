@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 import { PROGRESS_KEY, RUN_KEY, type RunProgress, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
+import { READ_OFFERS_KEY, READ_PROGRESS_KEY, type ReadOfferSnapshot, type ReadRunProgress } from '@/entrypoints/utils/readTask';
 import {
     buildDiagnosticReport,
     diagnosticFileName,
@@ -28,7 +29,7 @@ export default function DiagnosticsPanel({ results }: { results: TaskResults }) 
         void (async () => {
             try {
                 const [stored, alarm] = await Promise.all([
-                    browser.storage.local.get([RUN_KEY, PROGRESS_KEY, SCHEDULE_STAMP_KEY]),
+                    browser.storage.local.get([RUN_KEY, PROGRESS_KEY, SCHEDULE_STAMP_KEY, READ_PROGRESS_KEY, READ_OFFERS_KEY]),
                     browser.alarms.get(DAILY_CHECK_ALARM),
                 ]);
                 if (cancelled) return;
@@ -42,6 +43,8 @@ export default function DiagnosticsPanel({ results }: { results: TaskResults }) 
                     progress: (stored[PROGRESS_KEY] ?? null) as RunProgress | null,
                     nextCheckAt: alarm?.scheduledTime ?? null,
                     scheduleNotedAt: typeof stamp === 'number' ? stamp : null,
+                    readProgress: (stored[READ_PROGRESS_KEY] ?? null) as ReadRunProgress | null,
+                    readOffers: (stored[READ_OFFERS_KEY] ?? null) as ReadOfferSnapshot | null,
                 }));
             } catch {
                 if (!cancelled) setFailed(true);
@@ -66,7 +69,7 @@ export default function DiagnosticsPanel({ results }: { results: TaskResults }) 
     return (
         <section className="card" aria-labelledby="diagnostics-heading">
             <h2 id="diagnostics-heading" className="card-title">诊断信息</h2>
-            <p className="field-note">用于反馈问题的脱敏快照：扩展版本、浏览器 User-Agent（含浏览器与操作系统版本等环境信息）、轮次与调度时间、任务状态和结构化原因。不含账号、邮箱、Cookie、令牌、搜索内容和页面内容。</p>
+            <p className="field-note">用于反馈问题的脱敏快照：扩展版本、浏览器 User-Agent（含浏览器与操作系统版本等环境信息）、轮次与调度时间、任务状态和结构化原因，以及阅读任务本轮提交次数与服务器进度。不含账号、邮箱、Cookie、令牌、搜索内容和页面内容。</p>
             <pre className="diag-preview" aria-label="诊断内容预览">{text}</pre>
             <button
                 type="button"

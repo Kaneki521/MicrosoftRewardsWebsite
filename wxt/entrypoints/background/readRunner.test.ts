@@ -39,16 +39,17 @@ describe('阅读任务执行器', () => {
         expect(alarms).toContain(readAlarmName(run.id, 2));
     });
 
-    it('达到目标后写入完成结果、清掉轮次记录并放下正在阅读标记', async () => {
-        vi.mocked(getReadTask)
-            .mockResolvedValueOnce({ progress: 0, max: 2 })
-            .mockResolvedValueOnce({ progress: 2, max: 2 });
+    it('提交后读到满值即完成：积分目标是 max，不是提交次数', async () => {
+        let points = 0;
+        vi.mocked(getReadTask).mockImplementation(async () => ({ progress: points, max: 2 }));
+        vi.mocked(submitReadActivity).mockImplementation(async () => {
+            points = 2;
+        });
         const run = await beginRun(['read'], CONFIG);
         await startReading(run.id);
 
-        await handleReadAlarm({ name: readAlarmName(run.id, 2) });
-
-        expect(submitReadActivity).toHaveBeenCalledTimes(2);
+        // 2 分的 offer 一次提交就该到顶，不必凑满 2 次提交。
+        expect(submitReadActivity).toHaveBeenCalledTimes(1);
         const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
         expect(results?.read?.status).toBe('completed');
         expect(results?.read?.reason).toContain('2/2');
@@ -57,6 +58,49 @@ describe('阅读任务执行器', () => {
         const progress = await getStorageItem<ReadRunProgress>(READ_PROGRESS_KEY, StorageValues.LOCAL);
         expect(progress?.isReading).toBe(false);
         expect((await fakeBrowser.alarms.getAll()).filter((alarm) => alarm.name.startsWith('readActivity'))).toHaveLength(0);
+    });
+
+    it('每步之后重读服务器进度，按真实积分走完 30/30（baseline 3 分不被当成 3 次提交）', async () => {
+        // 12-01 的回归：起跑时服务器已经 3/30，旧代码把 3 + submitted 与 11 比，
+        // 提交 8 次就收工，剩下的 3 分整整丢了一轮。这里 3 分只是积分。
+        let points = 3;
+        vi.mocked(getReadTask).mockImplementation(async () => ({ progress: points, max: 30 }));
+        vi.mocked(submitReadActivity).mockImplementation(async () => {
+            points = Math.min(30, points + 3);
+        });
+        const run = await beginRun(['read'], CONFIG);
+        await startReading(run.id);
+
+        for (let step = 2; step <= 11; step += 1) {
+            if ((await getStorageItem(RUN_KEY, StorageValues.LOCAL)) == null) break;
+            await handleReadAlarm({ name: readAlarmName(run.id, step) });
+        }
+
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.read?.status).toBe('completed');
+        expect(results?.read?.reason).toContain('30/30');
+        // 3 分 + 9 次 × 3 分 = 30 分，刚好到顶；提交次数并没有被积分起点缩短。
+        expect(submitReadActivity).toHaveBeenCalledTimes(9);
+    });
+
+    it('提交到单轮上限仍未满时是结果待确认，而不是已完成', async () => {
+        let points = 0;
+        vi.mocked(getReadTask).mockImplementation(async () => ({ progress: points, max: 30 }));
+        vi.mocked(submitReadActivity).mockImplementation(async () => {
+            points += 1;
+        });
+        const run = await beginRun(['read'], CONFIG);
+        await startReading(run.id);
+
+        for (let step = 2; step <= 11; step += 1) {
+            await handleReadAlarm({ name: readAlarmName(run.id, step) });
+        }
+
+        expect(submitReadActivity).toHaveBeenCalledTimes(11);
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.read?.status).toBe('unconfirmed');
+        expect(results?.read?.reason).toContain('已提交 11 次');
+        expect(results?.read?.reason).toContain('11/30');
     });
 
     it('同一报警重复到达时只提交一次', async () => {
@@ -108,16 +152,57 @@ describe('阅读任务执行器', () => {
         await stopReading();
     });
 
-    it('服务器已完成时写明已完成，而不是单轮上限', async () => {
+    it('服务器确实已完成时，用一次探测提交确认后写明已完成', async () => {
         vi.mocked(getReadTask).mockResolvedValue({ progress: 30, max: 30 });
         const run = await beginRun(['read'], CONFIG);
 
         await startReading(run.id);
 
+        // 满值不能只看一眼就信：探测提交一次，进度仍在满值才收尾。
+        expect(submitReadActivity).toHaveBeenCalledTimes(1);
         const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
         expect(results?.read?.status).toBe('completed');
-        expect(results?.read?.reason).toBe('阅读任务已完成：30/30');
-        expect(submitReadActivity).not.toHaveBeenCalled();
+        expect(results?.read?.reason).toContain('30/30');
+        expect(results?.read?.reason).toContain('探测');
+        expect(await getStorageItem(RUN_KEY, StorageValues.LOCAL)).toBeNull();
+    });
+
+    it('服务器报满但实际是残留值时，探测后继续把这一轮跑完', async () => {
+        let points = 0;
+        let reads = 0;
+        vi.mocked(getReadTask).mockImplementation(async () => {
+            reads += 1;
+            // 起跑读到的是前一天残留的满值，之后读到的是真实进度。
+            return reads === 1 ? { progress: 30, max: 30 } : { progress: points, max: 30 };
+        });
+        vi.mocked(submitReadActivity).mockImplementation(async () => {
+            points = Math.min(30, points + 3);
+        });
+        const run = await beginRun(['read'], CONFIG);
+
+        await startReading(run.id);
+
+        const progress = await getStorageItem<ReadRunProgress>(READ_PROGRESS_KEY, StorageValues.LOCAL);
+        expect(progress).toMatchObject({ runId: run.id, submitted: 1, current: 3, isReading: true });
+        expect(await getStorageItem(RUN_KEY, StorageValues.LOCAL)).not.toBeNull();
+        expect(await fakeBrowser.alarms.get(readAlarmName(run.id, 2))).toBeDefined();
+
+        await handleReadAlarm({ name: readAlarmName(run.id, 2) });
+        expect(submitReadActivity).toHaveBeenCalledTimes(2);
+        await stopReading();
+    });
+
+    it('探测提交被拒时按结果待确认收尾，留给结果行重试', async () => {
+        vi.mocked(getReadTask).mockResolvedValue({ progress: 30, max: 30 });
+        vi.mocked(submitReadActivity).mockRejectedValue(new Error('服务器拒绝了这次提交'));
+        const run = await beginRun(['read'], CONFIG);
+
+        await startReading(run.id);
+
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.read?.status).toBe('unconfirmed');
+        expect(results?.read?.reason).toContain('30/30');
+        expect(results?.read?.reason).toContain('探测');
     });
 
     it('没有授权时结果是失败，并说明要去设置里授权', async () => {

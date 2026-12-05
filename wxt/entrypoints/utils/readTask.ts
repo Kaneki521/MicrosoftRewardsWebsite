@@ -35,6 +35,8 @@ export const READ_REQUEST_TIMEOUT_MS = 20000;
 // 本地存储键。授权信息只写 local：令牌不应随 sync 设置同步到其他设备。
 export const READ_AUTH_KEY = 'readAuth';
 export const READ_PROGRESS_KEY = 'readProgress';
+// 最近一次 /dapi/me 里阅读记录的原始解读，只写 local、只进诊断导出。
+export const READ_OFFERS_KEY = 'readOffers';
 
 // 报警名带上轮次与步骤，过期报警因此只能被它自己那一轮认领。
 export const READ_ALARM_PREFIX = 'readActivity';
@@ -61,21 +63,51 @@ export interface ReadAuth {
     lastErrorAt?: number;
 }
 
-// 一轮阅读的进度。baseline 是开始时的服务器进度，submitted 是本轮已确认提交的次数。
+// 一轮阅读的进度。这里有两个不同单位的数，任何时候都不能相加或直接比较：
+// - baseline / current / max 是服务端报的“积分进度”；
+// - submitted / claimed / target 是“本轮提交次数”与“单轮提交上限”。
+// 早期版本把 baseline + submitted 与 target 比较，于是 3 分被当成 3 次提交，
+// 一轮只提交 8 次就收工（服务器 27/30 却写“已完成”）。
 export interface ReadRunProgress {
     runId: number;
+    // 起跑时服务器报的进度（积分）。
     baseline: number;
     max: number;
+    // 单轮提交次数上限，由 readTargetFor 算出，只用来封顶，不代表积分目标。
     target: number;
+    // 本轮已确认提交的次数。
     submitted: number;
     // 已经认领（正在提交或已提交）的步骤号，用于让定时器和兜底报警只跑一次。
     claimed: number;
     isReading: boolean;
+    // 最近一次读到的服务器积分进度；满值判定只看它和 max。
+    current: number;
+    // 连续多少次提交后服务器进度没有推进。用来避免空转到单轮上限。
+    stale: number;
 }
 
 export interface ReadTaskInfo {
     progress: number;
     max: number;
+}
+
+// 一条命中阅读 offer 的 promotions 记录。同一个 offerid 在响应里出现多次时
+// 全都留在这里：readTaskFromMe 只取第一条，一旦第一条是跨日残留的满值，
+// 判定就会整天不执行，而导出里能看到到底有几条、各自是多少。
+export interface ReadOfferEntry {
+    offerid: string;
+    progress: number;
+    max: number;
+    attributes: Record<string, string | number | boolean>;
+}
+
+// 最近一次 /dapi/me 里阅读相关记录的快照，只用于诊断导出。
+export interface ReadOfferSnapshot {
+    at: number;
+    // 响应里 promotions 数组的长度，以及命中该 offerid 的条目数。
+    promotionCount: number;
+    matched: number;
+    offers: ReadOfferEntry[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -173,16 +205,50 @@ export function parseReadStartAlarm(name: string): { runId: number } | null {
 // 从 /dapi/me 的响应里取出阅读任务的进度。找不到 offer 时返回 null，
 // 由调用方区分 “没有这个任务” 和 “接口失败”。
 export function readTaskFromMe(payload: unknown): ReadTaskInfo | null {
+    const first = readOffersFromMe(payload)[0];
+    if (!first) return null;
+    return { progress: first.progress, max: first.max };
+}
+
+// 属性的诊断导出只保留标量，字符串截到 200 字符：这里要能看出 offer 的
+// 原始字段（title/description 之类），又不至于把整段页面文案塞进诊断文件。
+const ATTRIBUTE_TEXT_LIMIT = 200;
+
+function scalarAttributes(attributes: Record<string, unknown>): Record<string, string | number | boolean> {
+    const picked: Record<string, string | number | boolean> = {};
+    for (const [key, value] of Object.entries(attributes)) {
+        if (typeof value === 'number') picked[key] = Number.isFinite(value) ? value : 0;
+        else if (typeof value === 'boolean') picked[key] = value;
+        else if (typeof value === 'string') picked[key] = value.slice(0, ATTRIBUTE_TEXT_LIMIT);
+    }
+    return picked;
+}
+
+// 命中阅读 offer 的全部记录（按响应顺序）。同一 offerid 出现多次是已知现象：
+// 只有第一条会被 readTaskFromMe 采用，所以把条数与各条进度都留作诊断依据。
+export function readOffersFromMe(payload: unknown): ReadOfferEntry[] {
     const response = asRecord(asRecord(payload)?.response);
     const promotions = response?.promotions;
-    if (!Array.isArray(promotions)) return null;
+    if (!Array.isArray(promotions)) return [];
 
+    const entries: ReadOfferEntry[] = [];
     for (const item of promotions) {
         const attributes = asRecord(asRecord(item)?.attributes);
         if (attributes?.offerid !== READ_OFFER_ID) continue;
-        return { progress: toCount(attributes.progress), max: toCount(attributes.max) };
+        entries.push({
+            offerid: READ_OFFER_ID,
+            progress: toCount(attributes.progress),
+            max: toCount(attributes.max),
+            attributes: scalarAttributes(attributes),
+        });
     }
-    return null;
+    return entries;
+}
+
+// promotions 的总条数：没有命中 offerid 时也能看出响应本身是不是空的。
+export function promotionCountOf(payload: unknown): number {
+    const promotions = asRecord(asRecord(payload)?.response)?.promotions;
+    return Array.isArray(promotions) ? promotions.length : 0;
 }
 
 // 授权信息是否足以发起一次请求：refresh token 或尚未使用过的授权码。
@@ -197,4 +263,23 @@ export function readAuthIsFresh(auth: ReadAuth | null | undefined): boolean {
     const expiresAt = Number(auth.accessTokenExpiresAt) || 0;
     // 留一分钟余量，避免请求发出时刚好过期。
     return expiresAt > Date.now() + 60000;
+}
+
+// 旧版本写下的记录没有 current/stale，判定处不能读到 undefined。
+export function normalizedProgress(progress: ReadRunProgress | null): ReadRunProgress | null {
+    if (!progress) return null;
+    const count = (value: unknown): number => {
+        const n = Number(value);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    };
+    return {
+        ...progress,
+        baseline: count(progress.baseline),
+        max: count(progress.max),
+        target: count(progress.target),
+        submitted: count(progress.submitted),
+        claimed: count(progress.claimed),
+        current: count(progress.current),
+        stale: count(progress.stale),
+    };
 }

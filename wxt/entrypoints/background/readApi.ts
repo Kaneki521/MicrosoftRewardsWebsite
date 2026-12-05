@@ -18,15 +18,19 @@ import {
     READ_CLIENT_ID,
     READ_COUNTRY,
     READ_OFFER_ID,
+    READ_OFFERS_KEY,
     READ_REDIRECT_URI,
     READ_REQUEST_TIMEOUT_MS,
     READ_SCOPE,
     READ_TOKEN_URL,
     extractAuthCode,
     hasReadCredentials,
+    promotionCountOf,
     readAuthIsFresh,
+    readOffersFromMe,
     readTaskFromMe,
     type ReadAuth,
+    type ReadOfferSnapshot,
     type ReadTaskInfo,
 } from '@/entrypoints/utils/readTask';
 
@@ -318,7 +322,27 @@ export async function getRewardsMe(): Promise<unknown> {
 }
 
 export async function getReadTask(): Promise<ReadTaskInfo | null> {
-    return readTaskFromMe(await getRewardsMe());
+    const payload = await getRewardsMe();
+    // 每次读任务都留一份原始解读：同一个 offerid 在 promotions 里出现多条时，
+    // 判定用的是第一条，诊断导出要能看到到底有几条、各自多少。快照只是观察，
+    // 写失败不影响读取本身。
+    await recordReadOffers(payload);
+    return readTaskFromMe(payload);
+}
+
+async function recordReadOffers(payload: unknown): Promise<void> {
+    const offers = readOffersFromMe(payload);
+    const snapshot: ReadOfferSnapshot = {
+        at: Date.now(),
+        promotionCount: promotionCountOf(payload),
+        matched: offers.length,
+        offers,
+    };
+    try {
+        await setStorageItem(READ_OFFERS_KEY, snapshot, StorageValues.LOCAL);
+    } catch {
+        // 存储写满或工作线程即将回收：诊断缺一份快照，本轮照常继续。
+    }
 }
 
 // 一次阅读提交。id 是幂等键，必须每次新生成；offer 与 country 要和请求头一致。

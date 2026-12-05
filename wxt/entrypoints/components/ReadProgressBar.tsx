@@ -7,6 +7,8 @@ interface ReadProgressBarProps {
 
 // Reading submits one activity per step. The count is submissions confirmed by
 // the API, not points credited — the same distinction the search bar makes.
+// `total` is the per-round submission ceiling, not the points goal: a full offer
+// needs fewer submissions than the ceiling, so it must not read as a target.
 function ReadProgressBar({ completed, total }: ReadProgressBarProps) {
     const { completed: done, total: goal, percent } = toSearchProgress(completed, total);
     return (
@@ -16,7 +18,7 @@ function ReadProgressBar({ completed, total }: ReadProgressBarProps) {
             aria-valuenow={done}
             aria-valuemin={0}
             aria-valuemax={goal}
-            aria-label={`已提交 ${done} 次阅读，本轮目标 ${goal} 次，不代表获得积分`}
+            aria-label={`已提交 ${done} 次阅读，单轮上限 ${goal} 次，不代表获得积分`}
         >
             <div className="progress-summary">
                 <span className="progress-count">

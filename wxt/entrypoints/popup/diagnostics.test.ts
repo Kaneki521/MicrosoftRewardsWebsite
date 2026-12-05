@@ -199,6 +199,114 @@ describe('buildDiagnosticReport 脱敏', () => {
     });
 });
 
+describe('buildDiagnosticReport 阅读任务', () => {
+    it('导出本轮提交次数、服务器进度与命中记录条数', () => {
+        const report = buildDiagnosticReport({
+            extensionVersion: '3.1.6',
+            userAgent: 'ua',
+            now: NOW,
+            run: null,
+            results: {},
+            progress: null,
+            nextCheckAt: null,
+            scheduleNotedAt: null,
+            readProgress: {
+                runId: 7,
+                baseline: 3,
+                max: 30,
+                target: 11,
+                submitted: 8,
+                claimed: 8,
+                current: 27,
+                stale: 0,
+                isReading: true,
+            },
+            readOffers: {
+                at: NOW,
+                promotionCount: 3,
+                matched: 2,
+                offers: [
+                    { offerid: 'ENUS_readarticle3_30points', progress: 30, max: 30, attributes: { title: '阅读' } },
+                    { offerid: 'ENUS_readarticle3_30points', progress: 6, max: 30, attributes: {} },
+                ],
+            },
+        });
+
+        expect(report.read).toEqual({
+            runId: 7,
+            baseline: 3,
+            max: 30,
+            current: 27,
+            submitted: 8,
+            claimed: 8,
+            target: 11,
+            stale: 0,
+            isReading: true,
+        });
+        expect(report.readOffers).toEqual({
+            at: new Date(NOW).toISOString(),
+            promotionCount: 3,
+            matched: 2,
+            offers: [
+                { offerid: 'ENUS_readarticle3_30points', progress: 30, max: 30, attributes: { title: '阅读' } },
+                { offerid: 'ENUS_readarticle3_30points', progress: 6, max: 30, attributes: {} },
+            ],
+        });
+    });
+
+    it('没有阅读记录时对应字段为空，不编造数值', () => {
+        const report = buildDiagnosticReport({
+            extensionVersion: '3.1.6',
+            userAgent: 'ua',
+            now: NOW,
+            run: null,
+            results: {},
+            progress: null,
+            nextCheckAt: null,
+            scheduleNotedAt: null,
+        });
+        expect(report.read).toBeNull();
+        expect(report.readOffers).toBeNull();
+    });
+
+    it('阅读记录里的对象、长文本与敏感字段不进入导出', () => {
+        const text = formatDiagnosticReport(buildDiagnosticReport({
+            extensionVersion: '3.1.6',
+            userAgent: 'ua',
+            now: NOW,
+            run: null,
+            results: {},
+            progress: null,
+            nextCheckAt: null,
+            scheduleNotedAt: null,
+            readOffers: {
+                at: NOW,
+                promotionCount: 1,
+                matched: 1,
+                offers: [{
+                    offerid: 'ENUS_readarticle3_30points',
+                    progress: 1,
+                    max: 30,
+                    attributes: {
+                        nested: { cookie: 'MUID=abc' } as never,
+                        long: 'a'.repeat(500),
+                        note: '带 https://rewards.bing.com/?x=1 的参数',
+                    },
+                }],
+            },
+        }));
+
+        expect(text).not.toContain('MUID');
+        expect(text).not.toContain('nested');
+        expect(text).not.toContain('a'.repeat(300));
+        // 属性里的链接换成占位符，查询串不会原样带出。
+        expect(text).not.toContain('rewards.bing.com');
+        expect(text).not.toContain('https://');
+        expect(text).toContain('[link]');
+        expect(text).toContain('ENUS_readarticle3_30points');
+    });
+});
+
 describe('diagnosticFileName', () => {
     it('只含扩展版本与本地日期', () => {
         const name = diagnosticFileName('3.1.5', new Date(2026, 10, 7, 9, 30).getTime());
