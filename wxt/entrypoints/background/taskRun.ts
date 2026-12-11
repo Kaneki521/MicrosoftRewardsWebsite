@@ -155,6 +155,9 @@ function taskHadStarted(
             return state.dashboardStartedAt != null || state.dashboardTabId != null;
         case 'read':
             return readProgress?.runId === state.id;
+        case 'offers':
+            // 本任务自己打开的 Rewards 标签页就是「已开始」的证据。
+            return state.offersTabId != null;
         case 'checkin':
             // 签到只有一次请求，没有分步记录可以当作“已开始”的证据。真的发出去了
             // 就会落下结果，这里只会走到“还没开始就已经被放弃”的情况——按未执行
@@ -218,6 +221,7 @@ export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: nu
             claim: kinds.includes('claim'),
             read: kinds.includes('read'),
             checkin: kinds.includes('checkin'),
+            offers: kinds.includes('offers'),
             startedAt: Date.now(),
         });
         await setStorageItems({
@@ -390,6 +394,16 @@ export function noteDashboardTab(runId: number, tabId: number, deadline: number)
         const state = await read();
         if (!state || state.id !== runId) return;
         await write({ ...state, dashboardTabId: tabId, dashboardDeadline: deadline });
+    });
+}
+
+// 记录「更多活动」自己打开的 Rewards 标签页。它同时是「这项任务已经开始」的
+// 证据：启动清理据此保留当天尝试，巡检据此关闭本轮自己的页面。
+export function noteOffersTab(runId: number, tabId: number): Promise<void> {
+    return enqueue(async () => {
+        const state = await read();
+        if (!state || state.id !== runId) return;
+        await write({ ...state, offersTabId: tabId });
     });
 }
 

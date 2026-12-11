@@ -27,6 +27,14 @@ export const DEFAULTS = {
     // 每天 5/5/10/10/15/15 分，断签会丢后面的奖励。默认关闭：它写的是账号的
     // 签到记录，和登录/授权一样属于用户自己决定的事。
     autoCheckin: false,
+    // When on, a round also opens the Rewards "earn" page and clicks the activity
+    // cards there that still award points. Off by default: it opens several tabs
+    // in a row and brings each to the front while it does.
+    autoOffers: false,
+    // Seconds each activity page stays open before the task closes it. The page
+    // only credits the visit while it is open, so a value that is too short
+    // leaves the card unfinished. Raised by the user when that shows up.
+    offerLinger: 10,
     // Seconds to wait after the search task finishes before the reading task
     // starts. 0 starts it immediately; the reading task used to run in parallel
     // with search, which made the two compete for the same account quota.
@@ -55,7 +63,7 @@ export function matchingSearchPreset(searches: number): SearchPreset | null {
     return (SEARCH_PRESETS as readonly number[]).includes(searches) ? searches as SearchPreset : null;
 }
 
-export type NumericSetting = 'searches' | 'timeout' | 'closeTime' | 'readDelay' | 'autoRunDelay';
+export type NumericSetting = 'searches' | 'timeout' | 'closeTime' | 'readDelay' | 'autoRunDelay' | 'offerLinger';
 
 // Inclusive integer bounds. 0 is a real timeout and a real close time: the
 // runner turns a 0s gap into about 1s, and treats a 0s close time as "close
@@ -70,6 +78,8 @@ export const SETTING_LIMITS: Record<NumericSetting, { min: number; max: number }
     // Long enough to cover a slow cold start, short enough that the six-hour
     // check does not feel stalled.
     autoRunDelay: { min: 0, max: 600 },
+    // 下限 3 秒：页面还没开始计时就关掉等于没访问。上限足够应付慢网络。
+    offerLinger: { min: 3, max: 120 },
 };
 
 // Whole integers only. A blank field, a decimal and anything outside the range

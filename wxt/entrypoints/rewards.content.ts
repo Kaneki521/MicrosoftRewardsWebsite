@@ -12,6 +12,7 @@ import {
     type DailyPageReading,
 } from '@/entrypoints/utils/rewardsRecognition';
 import { PROBE_ATTRIBUTES, waitForMatch } from '@/entrypoints/utils/waitForMatch';
+import { clickOfferCards, verifyOfferCards } from '@/entrypoints/utils/offerFlow';
 import { oncePerPageRun } from '@/entrypoints/utils/oncePerPageRun';
 import { RUN_KEY, type TaskResult, type TaskRunState } from '@/entrypoints/utils/runState';
 import { storage } from '#imports';
@@ -26,6 +27,8 @@ interface DashboardRequest {
     runId?: number;
     doDailySet?: boolean;
     doClaim?: boolean;
+    // 「更多活动」分两步：先点击（step='click'），刷新页面后再核对（step='verify'）。
+    step?: 'click' | 'verify';
 }
 
 export default defineContentScript({
@@ -34,9 +37,23 @@ export default defineContentScript({
         if (!oncePerPageRun('_marContentScriptInjected')) return;
         browser.runtime.onMessage.addListener((request: DashboardRequest) => {
             if (request.action === 'runDashboard') void runDashboard(request);
+            if (request.action === 'runOffers') void runOffers(request);
         });
     },
 });
+
+// 「更多活动」的一次执行。点击与核对分两次消息：页面刷新会结束当前脚本，
+// 所以核对必须在刷新后的页面上重新发起。
+async function runOffers(request: DashboardRequest): Promise<void> {
+    const stopped = () => wasCancelled(request.runId);
+    if (request.step === 'verify') {
+        const outcome = await verifyOfferCards(stopped);
+        browser.runtime.sendMessage({ action: 'offersVerified', runId: request.runId, outcome }).catch(() => {});
+        return;
+    }
+    const outcome = await clickOfferCards(stopped);
+    browser.runtime.sendMessage({ action: 'offersClicked', runId: request.runId, outcome }).catch(() => {});
+}
 
 // Daily sets first: completing them can turn fresh points into claimable ones,
 // so claiming afterwards picks those up in the same visit. Either job may be off.

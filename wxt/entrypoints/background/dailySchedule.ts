@@ -10,6 +10,7 @@ import { openDailyRewards } from './dailyRewards';
 import { finishSearch, startSearches, stopSearches } from './searchRunner';
 import { finishRead, startReading, stopReading } from './readRunner';
 import { finishCheckin, startCheckin } from './checkinRunner';
+import { finishOffers, openOffers } from './offersRunner';
 import { clearTrackedTabsBefore } from './tabCleanup';
 import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeAttempt, revokeSearchGrants, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
@@ -32,6 +33,7 @@ interface RoundPlan {
     wantsClaim: boolean;
     wantsRead: boolean;
     wantsCheckin: boolean;
+    wantsOffers: boolean;
 }
 
 // What a round would run, from the user's settings. Shared by the button and
@@ -39,7 +41,7 @@ interface RoundPlan {
 // automatic path also requires autoRunEnabled.
 async function planRound(): Promise<RoundPlan> {
     const s = await getStorageItems(
-        ['searches', 'timeout', 'closeTime', 'readDelay', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin'],
+        ['searches', 'timeout', 'closeTime', 'readDelay', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin', 'autoOffers', 'offerLinger'],
         StorageValues.SYNC
     );
     const searches = clampSetting('searches', s.searches);
@@ -49,12 +51,14 @@ async function planRound(): Promise<RoundPlan> {
             timeout: clampSetting('timeout', s.timeout),
             closeTime: clampSetting('closeTime', s.closeTime),
             readDelay: clampSetting('readDelay', s.readDelay),
+            offerLinger: clampSetting('offerLinger', s.offerLinger),
         },
         wantsSearch: (s.active ?? DEFAULTS.active) && searches > 0,
         wantsDaily: s.autoDaily ?? DEFAULTS.autoDaily,
         wantsClaim: s.claimPoints ?? DEFAULTS.claimPoints,
         wantsRead: s.autoRead ?? DEFAULTS.autoRead,
         wantsCheckin: s.autoCheckin ?? DEFAULTS.autoCheckin,
+        wantsOffers: s.autoOffers ?? DEFAULTS.autoOffers,
     };
 }
 
@@ -65,6 +69,7 @@ function kindsOf(plan: RoundPlan, only?: TaskKind[]): TaskKind[] {
     if (plan.wantsClaim && (!only || only.includes('claim'))) kinds.push('claim');
     if (plan.wantsRead && (!only || only.includes('read'))) kinds.push('read');
     if (plan.wantsCheckin && (!only || only.includes('checkin'))) kinds.push('checkin');
+    if (plan.wantsOffers && (!only || only.includes('offers'))) kinds.push('offers');
     return kinds;
 }
 
@@ -182,6 +187,13 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
             finishCheckin(run.id, { status: 'failed', reason: reasonOf(error) })
         );
     }
+    if (pending.includes('offers')) {
+        // 更多活动自己开一个 Rewards 页、逐张点卡片；停留计时与关页都由它负责。
+        // 单项重试（only=['offers']）同样走这里，会重新打开页面并只点未完成的卡片。
+        void openOffers(run.id, plan.config.offerLinger ?? DEFAULTS.offerLinger, windowId).catch((error: unknown) =>
+            finishOffers(run.id, { status: 'failed', reason: reasonOf(error) })
+        );
+    }
     return { accepted: true };
 }
 
@@ -241,6 +253,8 @@ export async function stopRewards(): Promise<CommandReceipt> {
     await endRun(runId, 'read');
     // 签到没有页面，也没有报警：一次请求要么已经发出，要么还没发。
     await endRun(runId, 'checkin');
+    // 更多活动的页面由它自己的收尾关闭（见 tabCleanup 的停止分支）。
+    await endRun(runId, 'offers');
     return { accepted: true };
 }
 
@@ -267,14 +281,15 @@ export function isDailyCheckAlarm(name: string): boolean {
 // discipline tabCleanup uses for its sweep alarm. The task toggles alone no
 // longer arm it: they describe a manual round, not an automatic one.
 export async function scheduleDailyCheckAlarm(): Promise<void> {
-    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin'], StorageValues.SYNC);
+    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin', 'autoOffers'], StorageValues.SYNC);
     const autoRun = s.autoRunEnabled ?? DEFAULTS.autoRunEnabled;
     const hasTask =
         (s.active ?? DEFAULTS.active) ||
         (s.autoDaily ?? DEFAULTS.autoDaily) ||
         (s.claimPoints ?? DEFAULTS.claimPoints) ||
         (s.autoRead ?? DEFAULTS.autoRead) ||
-        (s.autoCheckin ?? DEFAULTS.autoCheckin);
+        (s.autoCheckin ?? DEFAULTS.autoCheckin) ||
+        (s.autoOffers ?? DEFAULTS.autoOffers);
     if (!autoRun || !hasTask) {
         await browser.alarms.clear(DAILY_CHECK_ALARM);
         await noteDailyCheckScheduled();

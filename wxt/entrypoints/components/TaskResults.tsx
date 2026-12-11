@@ -11,6 +11,7 @@ const LABELS: Record<TaskKind, string> = {
     claim: '领取积分',
     read: '阅读任务',
     checkin: '每日签到',
+    offers: '更多活动',
 };
 
 // Same shape as the popup's check-time formatter: date plus clock time, so a
@@ -33,7 +34,7 @@ const STATUS_TEXT: Record<TaskStatus, string> = {
     'not-started': '未执行',
 };
 
-const ORDER: TaskKind[] = ['search', 'checkin', 'daily', 'claim', 'read'];
+const ORDER: TaskKind[] = ['search', 'checkin', 'offers', 'daily', 'claim', 'read'];
 
 // 手动入口（A08）：每日活动与领取在“待确认/失败”时，页面上可能有识别器
 // 无法确认的内容——未知类型的卡片、需要实际作答的活动、或根本无法判读的

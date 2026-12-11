@@ -35,6 +35,7 @@ const ATTEMPT_LABELS: Record<TaskKind, string> = {
     claim: '领取积分',
     read: '阅读任务',
     checkin: '每日签到',
+    offers: '更多活动',
 };
 
 function App() {
@@ -47,6 +48,8 @@ function App() {
     const claimStore = useStorage<boolean>('claimPoints', DEFAULTS.claimPoints, StorageValues.SYNC);
     const autoReadStore = useStorage<boolean>('autoRead', DEFAULTS.autoRead, StorageValues.SYNC);
     const autoCheckinStore = useStorage<boolean>('autoCheckin', DEFAULTS.autoCheckin, StorageValues.SYNC);
+    const autoOffersStore = useStorage<boolean>('autoOffers', DEFAULTS.autoOffers, StorageValues.SYNC);
+    const offerLingerStore = useStorage<number>('offerLinger', DEFAULTS.offerLinger, StorageValues.SYNC);
     const readDelayStore = useStorage<number>('readDelay', DEFAULTS.readDelay, StorageValues.SYNC);
     const autoRunStore = useStorage<boolean>('autoRunEnabled', DEFAULTS.autoRunEnabled, StorageValues.SYNC);
     const autoRunDelayStore = useStorage<number>('autoRunDelay', DEFAULTS.autoRunDelay, StorageValues.SYNC);
@@ -67,6 +70,10 @@ function App() {
     const autoRead = autoReadStore.value;
     const autoCheckin = autoCheckinStore.value;
     const setAutoCheckin = autoCheckinStore.setValue;
+    const autoOffers = autoOffersStore.value;
+    const setAutoOffers = autoOffersStore.setValue;
+    const offerLingerStored = offerLingerStore.value;
+    const setOfferLinger = offerLingerStore.setValue;
     const setAutoRead = autoReadStore.setValue;
     const readDelayStored = readDelayStore.value;
     const setReadDelay = readDelayStore.setValue;
@@ -92,6 +99,7 @@ function App() {
     const timeout = clampSetting('timeout', timeoutStored);
     const closeTime = clampSetting('closeTime', closeTimeStored);
     const readDelay = clampSetting('readDelay', readDelayStored);
+    const offerLinger = clampSetting('offerLinger', offerLingerStored);
     const autoRunDelay = clampSetting('autoRunDelay', autoRunDelayStored);
 
     // The update badge is dismissed once the popup is opened — but the badge
@@ -176,7 +184,7 @@ function App() {
     const hasResults = isLoaded && (results.search || results.daily || results.claim);
     // "开始任务" needs at least one task selected. Auto-run is a separate switch:
     // off only means the alarm and startup will not start a round.
-    const hasTaskSelected = active || autoDaily || claimPoints || autoRead || autoCheckin;
+    const hasTaskSelected = active || autoDaily || claimPoints || autoRead || autoCheckin || autoOffers;
     const isStopping = phase === 'stopping' || stopRequested;
 
     // Gaps this short are honoured, but whether Microsoft credits them cannot
@@ -186,7 +194,7 @@ function App() {
 
     const status = statusView({ isLoaded, isStopping, isRunning, results });
     const handlingCount = countNeedsHandling(results);
-    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, autoCheckinStore, readDelayStore, autoRunStore, autoRunDelayStore];
+    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, autoCheckinStore, autoOffersStore, offerLingerStore, readDelayStore, autoRunStore, autoRunDelayStore];
     const saveState = combinedSave(bindings.map((binding) => binding.saveState));
     const loadState = combinedLoad(bindings.map((binding) => binding.loadState));
     // Starting a round uses the values on screen, so it waits until every
@@ -274,6 +282,7 @@ function App() {
                             <TaskTile id="claimPoints" label="领取积分" checked={claimPoints} onChange={setClaimPoints} disabled={settingsUnreadable} />
                             <TaskTile id="autoRead" label="完成阅读任务" checked={autoRead} onChange={setAutoRead} disabled={settingsUnreadable} />
                         <TaskTile id="autoCheckin" label="每日签到" checked={autoCheckin} onChange={setAutoCheckin} disabled={settingsUnreadable} />
+                            <TaskTile id="autoOffers" label="更多活动" checked={autoOffers} onChange={setAutoOffers} disabled={settingsUnreadable} />
                         </div>
                     </section>
                 </div>
@@ -349,6 +358,25 @@ function App() {
                         <ReadAuthPanel />
                     </section>
                 </div>
+
+                <div className="group">
+                    <h2 className="group-title">更多活动</h2>
+                    <section className="card">
+                        <div className="param-grid">
+                            <NumberInput
+                                id="offerLinger"
+                                kind="offerLinger"
+                                label="活动页停留"
+                                unit="秒"
+                                hint={`${SETTING_LIMITS.offerLinger.min}～${SETTING_LIMITS.offerLinger.max} 的整数`}
+                                value={offerLinger}
+                                onChange={setOfferLinger}
+                                disabled={settingsUnreadable}
+                            />
+                        </div>
+                        <p className="field-note">勾选「更多活动」后，扩展会打开 Rewards 的「积分赚取」页，依次点开还没完成的活动卡片，每个页面停留上面这个秒数后关闭。停留时间太短时卡片可能不会显示「已完成」，把秒数调大即可。</p>
+                    </section>
+                </div>
                 {settingsDirtyWhileRunning && (
                     <p className="field-note" role="status">设置将用于下一轮任务。</p>
                 )}
@@ -389,7 +417,7 @@ function App() {
                 <p className="round-note">
                     {isRunning
                         ? runningSummary(resultsOfRound(results, runId), displaySearches, displayTimeout)
-                        : nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, searches, timeout })}
+                        : nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, offers: autoOffers, searches, timeout })}
                 </p>
                 {settingsDirtyWhileRunning && (
                     <p className="field-note" role="status">设置将用于下一轮任务。</p>
@@ -454,7 +482,7 @@ function App() {
                 <button type="button" className="advanced-row" onClick={() => setShowSettings(true)}>
                     <span className="advanced-text">
                         <span className="advanced-title">高级设置</span>
-                        <span className="advanced-sub">{nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, searches, timeout })}</span>
+                        <span className="advanced-sub">{nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, offers: autoOffers, searches, timeout })}</span>
                     </span>
                     <Icon name="chevron-right" />
                 </button>

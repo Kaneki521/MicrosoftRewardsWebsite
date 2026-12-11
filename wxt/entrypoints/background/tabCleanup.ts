@@ -7,6 +7,7 @@ import { endRun, recordResult } from './taskRun';
 import { finishSearch } from './searchRunner';
 import { finishRead } from './readRunner';
 import { finishCheckin } from './checkinRunner';
+import { finishOffers } from './offersRunner';
 import { CLEANUP_ALARM, ensureCleanupAlarm, isCleanupAlarm } from './cleanupAlarm';
 
 // Re-exported for the worker's alarm router and the tests that already import
@@ -117,7 +118,11 @@ async function settleDashboardIfGone(): Promise<void> {
     const readDeadline = run.readDeadline ?? roundStart(run) + READ_ROUND_FALLBACK_MS;
     const abandonedRead = Boolean(run.read) && !run.search && !stopping && readDeadline <= Date.now();
     const abandonedCheckin = Boolean(run.checkin) && !run.search && !stopping && readDeadline <= Date.now();
-    if (dashboardKinds.length === 0 && !stoppingSearch && !abandonedSearch && !stoppingRead && !abandonedRead && !stoppingCheckin && !abandonedCheckin) return;
+    // 更多活动自己的页面就是它的进度：页还在而 worker 已经不管它，只能靠这里收尾。
+    const stoppingOffers = stopping && run.offers;
+    const abandonedOffers = Boolean(run.offers) && !run.search && !stopping && readDeadline <= Date.now();
+    if (dashboardKinds.length === 0 && !stoppingSearch && !abandonedSearch && !stoppingRead && !abandonedRead
+        && !stoppingCheckin && !abandonedCheckin && !stoppingOffers && !abandonedOffers) return;
 
     // The dashboard half still owns its page: if its own tab is alive and its
     // deadline has not passed, only the search half may be settled here.
@@ -153,6 +158,12 @@ async function settleDashboardIfGone(): Promise<void> {
         await finishCheckin(run.id, cancelled);
     } else if (abandonedCheckin) {
         await finishCheckin(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮签到' });
+    }
+    // 更多活动通过它自己的收尾结束：关闭本轮打开的 Rewards 页，再写结果。
+    if (stoppingOffers) {
+        await finishOffers(run.id, cancelled);
+    } else if (abandonedOffers) {
+        await finishOffers(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮更多活动' });
     }
 }
 

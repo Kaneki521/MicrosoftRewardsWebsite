@@ -4,7 +4,7 @@
 
 // The tasks a round can run. Kept as one list so every loop over "all tasks"
 // (round records, result rows, retries, diagnostics) grows together.
-export const TASK_KINDS = ['search', 'daily', 'claim', 'read', 'checkin'] as const;
+export const TASK_KINDS = ['search', 'daily', 'claim', 'read', 'checkin', 'offers'] as const;
 
 export type TaskKind = (typeof TASK_KINDS)[number];
 
@@ -55,6 +55,12 @@ export interface TaskRunState {
     read?: boolean;
     // 每日签到只发一次接口请求，不占标签页。可选原因同 read：旧记录没有这个标志。
     checkin?: boolean;
+    // 「更多活动」打开 Rewards 的 earn 页并逐张打开活动卡片。它占用自己打开的
+    // 那个 Rewards 标签页。可选原因同 read。
+    offers?: boolean;
+    // 本任务自己打开的 Rewards 标签页，也是它「已经开始」的证据：巡检与启动清理
+    // 靠这个 id 关掉本轮的页面，而不是去关用户自己打开的 Rewards 页。
+    offersTabId?: number;
     // When the round started. The fallback deadline for a round whose dashboard
     // tab was never recorded (the create failed, or the worker died in the gap),
     // so a sweep cannot mistake a just-started round for an abandoned one.
@@ -97,6 +103,8 @@ export interface RunConfig {
     // 搜索结束后到阅读任务开始之间的等待秒数。旧轮次记录没有这个字段，
     // 读取时回退到默认值。
     readDelay?: number;
+    // 每个活动页面打开后停留多少秒再关闭。旧轮次记录没有这个字段，读取时回退到默认值。
+    offerLinger?: number;
 }
 
 export interface RunProgress {
@@ -114,6 +122,7 @@ export type TaskAttempts = {
     claim?: string;
     read?: string;
     checkin?: string;
+    offers?: string;
 };
 
 // Which round recorded the attempt above. A round abandoned before the task

@@ -41,7 +41,7 @@ export interface DiagnosticRun {
     phase: string;
     // 存储里的开始时间不合形状时为 null，不回退成其他时刻。
     startedAt: string | null;
-    tasks: { search: boolean; daily: boolean; claim: boolean; read: boolean };
+    tasks: { search: boolean; daily: boolean; claim: boolean; read: boolean; checkin: boolean; offers: boolean };
     progress: { opened: number; total: number; isSearching: boolean };
 }
 
@@ -186,7 +186,14 @@ export function buildDiagnosticReport(input: DiagnosticInput): DiagnosticReport 
             phase: input.run.phase,
             startedAt: iso(input.run.startedAt),
             // 本轮被要求执行哪些任务；不含标签页 id 与设置数值。
-            tasks: { search: flag(input.run.search), daily: flag(input.run.daily), claim: flag(input.run.claim), read: flag(input.run.read) },
+            tasks: {
+                search: flag(input.run.search),
+                daily: flag(input.run.daily),
+                claim: flag(input.run.claim),
+                read: flag(input.run.read),
+                checkin: flag(input.run.checkin),
+                offers: flag(input.run.offers),
+            },
             progress: {
                 opened: num(input.progress?.opened) ?? 0,
                 total: num(input.progress?.total) ?? 0,

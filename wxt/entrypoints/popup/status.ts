@@ -69,6 +69,7 @@ const TASK_LABELS = [
     ['claim', '领取积分'],
     ['read', '阅读任务'],
     ['checkin', '每日签到'],
+    ['offers', '更多活动'],
 ] as const;
 
 // A write still in flight wins over an earlier success. One field finishing
@@ -97,6 +98,7 @@ export function nextRoundSummary(input: {
     claim: boolean;
     read: boolean;
     checkin: boolean;
+    offers: boolean;
     searches: number;
     timeout: number;
 }): string {
