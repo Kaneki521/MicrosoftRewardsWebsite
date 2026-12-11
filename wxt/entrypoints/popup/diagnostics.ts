@@ -54,7 +54,7 @@ export interface DiagnosticReport {
     run: DiagnosticRun | null;
     results: Partial<Record<string, DiagnosticTaskResult>>;
     schedule: { nextCheckAt: string | null; notedAt: string | null };
-    // 本轮阅读的提交次数（submitted/target）与服务器积分进度（current/max）。
+    // 本轮阅读的提交次数（submitted/target）与实际到账积分（credited/max）。
     read: DiagnosticReadProgress | null;
     // /dapi/me 里命中阅读 offer 的全部记录（最近一次读取的快照）。
     readOffers: DiagnosticReadOffers | null;
@@ -62,16 +62,16 @@ export interface DiagnosticReport {
 
 export interface DiagnosticReadProgress {
     runId: number | null;
-    // 积分：起跑时服务器报的进度、上限、最后一次读到的进度。
-    baseline: number;
+    // 积分：本周期的目标、本轮实际到账、最近一次提交后的账号总分。
     max: number;
-    current: number;
+    credited: number;
+    balance: number;
     // 提交次数：本轮已提交、已认领的步骤、单轮上限。
     submitted: number;
     claimed: number;
     target: number;
-    // 连续未推进的次数与“正在提交”标记。
-    stale: number;
+    // 连续未到账的次数与“正在提交”标记。
+    noCredit: number;
     isReading: boolean;
 }
 
@@ -146,13 +146,13 @@ function readProgressOf(progress: ReadRunProgress | null | undefined): Diagnosti
     if (progress == null || typeof progress !== 'object') return null;
     return {
         runId: num(progress.runId) ?? null,
-        baseline: count(progress.baseline),
         max: count(progress.max),
-        current: count(progress.current),
+        credited: count(progress.credited),
+        balance: count(progress.balance),
         submitted: count(progress.submitted),
         claimed: count(progress.claimed),
         target: count(progress.target),
-        stale: count(progress.stale),
+        noCredit: count(progress.noCredit),
         isReading: flag(progress.isReading),
     };
 }

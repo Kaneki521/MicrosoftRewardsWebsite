@@ -9,6 +9,7 @@ import { MIGRATION_KEY, STATE_MIGRATION_VERSION, TASK_KINDS, runStartedAt, type 
 import { openDailyRewards } from './dailyRewards';
 import { finishSearch, startSearches, stopSearches } from './searchRunner';
 import { finishRead, startReading, stopReading } from './readRunner';
+import { finishCheckin, startCheckin } from './checkinRunner';
 import { clearTrackedTabsBefore } from './tabCleanup';
 import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeAttempt, revokeSearchGrants, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
@@ -30,6 +31,7 @@ interface RoundPlan {
     wantsDaily: boolean;
     wantsClaim: boolean;
     wantsRead: boolean;
+    wantsCheckin: boolean;
 }
 
 // What a round would run, from the user's settings. Shared by the button and
@@ -37,7 +39,7 @@ interface RoundPlan {
 // automatic path also requires autoRunEnabled.
 async function planRound(): Promise<RoundPlan> {
     const s = await getStorageItems(
-        ['searches', 'timeout', 'closeTime', 'readDelay', 'active', 'autoDaily', 'claimPoints', 'autoRead'],
+        ['searches', 'timeout', 'closeTime', 'readDelay', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin'],
         StorageValues.SYNC
     );
     const searches = clampSetting('searches', s.searches);
@@ -52,6 +54,7 @@ async function planRound(): Promise<RoundPlan> {
         wantsDaily: s.autoDaily ?? DEFAULTS.autoDaily,
         wantsClaim: s.claimPoints ?? DEFAULTS.claimPoints,
         wantsRead: s.autoRead ?? DEFAULTS.autoRead,
+        wantsCheckin: s.autoCheckin ?? DEFAULTS.autoCheckin,
     };
 }
 
@@ -61,6 +64,7 @@ function kindsOf(plan: RoundPlan, only?: TaskKind[]): TaskKind[] {
     if (plan.wantsDaily && (!only || only.includes('daily'))) kinds.push('daily');
     if (plan.wantsClaim && (!only || only.includes('claim'))) kinds.push('claim');
     if (plan.wantsRead && (!only || only.includes('read'))) kinds.push('read');
+    if (plan.wantsCheckin && (!only || only.includes('checkin'))) kinds.push('checkin');
     return kinds;
 }
 
@@ -170,6 +174,14 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
             );
         }
     }
+    if (pending.includes('checkin')) {
+        // 签到是一次接口请求，不占标签页、不等搜索，轮次一开始就能发。
+        // 单项重试（only=['checkin']）是用户明确要求再签一次，忽略「今天已签」。
+        const forceCheckin = options.manual === true && options.only?.length === 1 && options.only[0] === 'checkin';
+        void startCheckin(run.id, { force: forceCheckin }).catch((error: unknown) =>
+            finishCheckin(run.id, { status: 'failed', reason: reasonOf(error) })
+        );
+    }
     return { accepted: true };
 }
 
@@ -227,6 +239,8 @@ export async function stopRewards(): Promise<CommandReceipt> {
     // cleared. Its result is already settled above, so the flag can go now; a
     // step that was mid-flight is turned away by the same record check.
     await endRun(runId, 'read');
+    // 签到没有页面，也没有报警：一次请求要么已经发出，要么还没发。
+    await endRun(runId, 'checkin');
     return { accepted: true };
 }
 
@@ -253,13 +267,14 @@ export function isDailyCheckAlarm(name: string): boolean {
 // discipline tabCleanup uses for its sweep alarm. The task toggles alone no
 // longer arm it: they describe a manual round, not an automatic one.
 export async function scheduleDailyCheckAlarm(): Promise<void> {
-    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead'], StorageValues.SYNC);
+    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin'], StorageValues.SYNC);
     const autoRun = s.autoRunEnabled ?? DEFAULTS.autoRunEnabled;
     const hasTask =
         (s.active ?? DEFAULTS.active) ||
         (s.autoDaily ?? DEFAULTS.autoDaily) ||
         (s.claimPoints ?? DEFAULTS.claimPoints) ||
-        (s.autoRead ?? DEFAULTS.autoRead);
+        (s.autoRead ?? DEFAULTS.autoRead) ||
+        (s.autoCheckin ?? DEFAULTS.autoCheckin);
     if (!autoRun || !hasTask) {
         await browser.alarms.clear(DAILY_CHECK_ALARM);
         await noteDailyCheckScheduled();

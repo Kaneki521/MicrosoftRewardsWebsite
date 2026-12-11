@@ -406,6 +406,34 @@ button, input, select {
     margin-top: var(--space-4);
 }
 
+/* 任务进度卡片最下面一条：今日积分汇总。与上面的任务行用一条分隔线隔开。 */
+.daily-points {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-4) var(--space-8);
+    margin: var(--space-12) 0 0;
+    padding-top: var(--space-12);
+    font-size: var(--font-12);
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+}
+
+.daily-points-label {
+    color: var(--text);
+    font-weight: var(--weight-medium);
+}
+
+.daily-points-value {
+    font-size: var(--font-16);
+    font-weight: var(--weight-semibold);
+    color: var(--text);
+}
+
+.daily-points-detail {
+    overflow-wrap: anywhere;
+}
+
 .switch-row {
     display: flex;
     align-items: center;

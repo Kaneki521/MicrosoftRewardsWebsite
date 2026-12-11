@@ -17,6 +17,8 @@ import {
     readStartAlarmName,
     readTargetFor,
     readTaskFromMe,
+    dateIdOfRewardsStamp,
+    streakLastCheckinFromMe,
 } from '@/entrypoints/utils/readTask';
 
 describe('buildReadAuthUrl', () => {
@@ -123,18 +125,46 @@ describe('readTaskFromMe', () => {
 });
 
 describe('normalizedProgress', () => {
-    it('旧记录缺 current/stale 时补 0，判定不会读到 undefined', () => {
+    it('旧记录缺 credited/noCredit/balance 时补 0，判定不会读到 undefined', () => {
         const old = {
             runId: 7,
-            baseline: 30,
             max: 30,
             target: 11,
             submitted: 0,
             claimed: 0,
             isReading: false,
         };
-        expect(normalizedProgress(old as never)).toMatchObject({ current: 0, stale: 0, baseline: 30 });
+        expect(normalizedProgress(old as never)).toMatchObject({ credited: 0, noCredit: 0, balance: 0, max: 30 });
         expect(normalizedProgress(null)).toBeNull();
+    });
+});
+
+describe('签到时间戳', () => {
+    it('把 App 的日期写法转成本地日历日 id', () => {
+        expect(dateIdOfRewardsStamp('2026/12/7 10:26:19')).toBe('2026-12-07');
+        expect(dateIdOfRewardsStamp('2026/1/1 0:00:00')).toBe('2026-01-01');
+        expect(dateIdOfRewardsStamp('0001/1/1 8:00:00')).toBe('0001-01-01');
+    });
+
+    it('认不出的写法返回 null，不能当成今天', () => {
+        expect(dateIdOfRewardsStamp('')).toBeNull();
+        expect(dateIdOfRewardsStamp('2026-12-07')).toBeNull();
+        expect(dateIdOfRewardsStamp(undefined)).toBeNull();
+        expect(dateIdOfRewardsStamp('2026/13/1')).toBeNull();
+    });
+
+    it('从 /dapi/me 里取 streak 的最近签到日期', () => {
+        const payload = {
+            response: {
+                promotions: [
+                    { attributes: { offerid: 'ENUS_readarticle3_30points', progress: 30, max: 30 } },
+                    { attributes: { type: 'streak', activity_progress: 24, last_updated: '2026/12/7 8:26:30' } },
+                ],
+            },
+        };
+        expect(streakLastCheckinFromMe(payload)).toBe('2026-12-07');
+        expect(streakLastCheckinFromMe({ response: { promotions: [] } })).toBeNull();
+        expect(streakLastCheckinFromMe(null)).toBeNull();
     });
 });
 

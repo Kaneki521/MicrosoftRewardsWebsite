@@ -10,6 +10,7 @@ const LABELS: Record<TaskKind, string> = {
     daily: '每日活动',
     claim: '领取积分',
     read: '阅读任务',
+    checkin: '每日签到',
 };
 
 // Same shape as the popup's check-time formatter: date plus clock time, so a
@@ -32,7 +33,7 @@ const STATUS_TEXT: Record<TaskStatus, string> = {
     'not-started': '未执行',
 };
 
-const ORDER: TaskKind[] = ['search', 'daily', 'claim', 'read'];
+const ORDER: TaskKind[] = ['search', 'checkin', 'daily', 'claim', 'read'];
 
 // 手动入口（A08）：每日活动与领取在“待确认/失败”时，页面上可能有识别器
 // 无法确认的内容——未知类型的卡片、需要实际作答的活动、或根本无法判读的
@@ -127,15 +128,23 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
     // The row's retry button is held while its receipt is in flight, so a
     // double click sends one command instead of a second one to be refused.
     const [pending, setPending] = useState(false);
-    // 阅读的“已完成”可能是服务器报的满值（跨日残留或别处已完成），本扩展分辨
-    // 不了，所以给一个探测/强制重试入口：点一下会真的提交一次并重读进度。
-    const probeRetry = kind === 'read' && result.status === 'completed';
+    // 阅读的「已完成」只代表本轮观察到的到账，服务端仍可能还有余量（比如当天在
+    // 别处读过一部分），所以已完成的阅读行也保留入口：点一下继续提交。
+    const readContinue = kind === 'read' && result.status === 'completed';
+    // 签到同样保留入口：服务端可能没记下这次签到，或当天在 App 里签过之后还想
+    // 再确认一次。点它会让后台忽略「今天已签」直接再提交一次。
+    const checkinForce = kind === 'checkin' && (result.status === 'completed' || result.status === 'not-needed');
     const readKind = kind === 'read';
-    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled' || result.status === 'not-started' || probeRetry);
+    const checkinKind = kind === 'checkin';
+    const canRetry = !isRunning && (result.status === 'failed' || result.status === 'unconfirmed' || result.status === 'cancelled' || result.status === 'not-started' || readContinue || checkinForce);
     // The gate is checked in the handler as well as on the button: a click can
     // be dispatched around the disabled attribute.
     const retryBlocked = pending || settingsNotReady;
-    const retryLabel = probeRetry ? '重新核对阅读任务（会提交一次探测）' : `重试${LABELS[kind]}`;
+    const retryLabel = readContinue
+        ? '继续跑阅读任务（继续提交，直到到账满或服务器不再加分）'
+        : checkinForce
+            ? '强制重试签到（忽略今天已签到，再提交一次）'
+            : `重试${LABELS[kind]}`;
     const tone = TONE[result.status];
     // 阅读任务在结果行里多两种中间态：等待起跑与正在提交。两者都属于
     // “进行中”，但用户需要知道它是在等搜索，还是已经在提交。
@@ -145,7 +154,7 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
     // 只有属于这条结果的轮次（runId 相同）才配对，避免贴上别轮次数。
     const settledReadCounts = kind === 'read' && !readLive && readProgress && readProgress.max > 0
         && readProgress.runId != null && readProgress.runId === result.runId
-        ? `本轮提交 ${readProgress.completed} 次 · 服务器进度 ${readProgress.progress}/${readProgress.max}`
+        ? `本轮提交 ${readProgress.submitted} 次 · 到账 ${readProgress.credited} 分`
         : null;
     const readActive = readLive && readProgress?.isReading === true;
     const readWaiting = readLive && !readActive;
@@ -182,7 +191,7 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
                         {canRetry && (
                             <button
                                 type="button"
-                                className={readKind ? 'task-retry task-retry--text' : 'task-retry'}
+                                className={readKind || checkinKind ? 'task-retry task-retry--text' : 'task-retry'}
                                 onClick={retryTask}
                                 disabled={retryBlocked}
                                 aria-disabled={retryBlocked}
@@ -192,7 +201,8 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
                                 <Icon name="rotate-ccw" />
                                 {/* 阅读的重试是个新入口，只画一个 ↺ 图标在“已完成流程”
                                     旁边几乎不会被发现，所以这一行带文字。 */}
-                                {readKind && <span className="task-retry-text">{probeRetry ? '核对' : '重试'}</span>}
+                                {readKind && <span className="task-retry-text">{readContinue ? '继续' : '重试'}</span>}
+                                {checkinKind && <span className="task-retry-text">{checkinForce ? '签到' : '重试'}</span>}
                             </button>
                         )}
                         {needsManualEntry && (
@@ -204,14 +214,13 @@ function TaskRow({ kind, result, isRunning, isCurrentRound, settingsNotReady, re
                 </div>
                 {readActive && readProgress && readProgress.target > 0 && (
                     <div className="task-read-progress">
-                        <ReadProgressBar completed={readProgress.completed} total={readProgress.target} />
+                        <ReadProgressBar completed={readProgress.submitted} total={readProgress.target} />
                     </div>
                 )}
-                {/* 提交次数与积分进度是两回事：进度条数的是提交，这里给出服务器
-                    实际报的积分进度，避免“已提交 11 次”被读成“已得分”。 */}
+                {/* 提交次数与积分是两回事：进度条数的是提交，这里给出本轮真的到账了几分。 */}
                 {readActive && readProgress && readProgress.max > 0 && (
                     <p className="task-meta">
-                        服务器进度 {readProgress.progress}/{readProgress.max}
+                        本轮到账 {readProgress.credited} 分（目标 {readProgress.max} 分）
                     </p>
                 )}
                 {settledReadCounts && <p className="task-meta">{settledReadCounts}</p>}

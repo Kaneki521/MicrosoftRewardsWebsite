@@ -18,12 +18,58 @@ export const READ_TOKEN_URL = 'https://login.live.com/oauth20_token.srf';
 // Rewards 移动端接口。AppId 与 country 必须与请求头、请求体一致，
 // 否则同一个账号读不到这份 offer。
 export const READ_API_BASE = 'https://prod.rewardsplatform.microsoft.com/dapi';
-export const READ_APP_ID = 'SAAndroid/31.4.2110003555';
+// 客户端版本号：必须与手机 App 一致（抓包确认 32.6）。签到（type=103）用旧版本号
+// 提交时服务端会返回 p=0、一分不加，所以这里跟着 App 走。
+export const READ_APP_ID = 'SAAndroid/32.6.2110003561';
 // 原脚本固定使用 cn；这是该 offer 的账号区域标记，不是界面语言。
 export const READ_COUNTRY = 'cn';
+// 请求头里的三项目标值，取自手机 App 的真实抓包。缺了它们阅读提交也能成功，
+// 补上是为了和 App 的行为一致，减少被当成异常客户端的机会。
+export const READ_PARTNER_ID = 'startapp';
+export const READ_LANGUAGE = 'zh';
+export const READ_FLIGHTS = 'rwgobig';
+
+// 活动类型：阅读与签到走同一个 POST /me/activities 端点，只有 type 不同。
+export const READ_ACTIVITY_TYPE = 101;
+export const CHECKIN_ACTIVITY_TYPE = 103;
+// 签到每天最多尝试的次数：1 次 + 2 次重试。
+export const CHECKIN_MAX_ATTEMPTS = 3;
+
+// streak 那条 offer 的属性名。它的 last_updated 是「最近一次签到」的唯一可靠信号：
+// Gamification_Sapphire_DailyCheckIn 那条记录的 progress/complete/last_updated 永远不变。
+const STREAK_TYPE = 'streak';
+
+// 「2026/12/7 10:26:19」这种没有补零的日期，转成本地日历日 id（2026-12-07）。
+// 解析不出来时返回 null，调用方按「不知道」处理，不要当成今天。
+export function dateIdOfRewardsStamp(value: unknown): string | null {
+    const text = typeof value === 'string' ? value.trim() : '';
+    const match = /^(\d{4})\/(\d{1,2})\/(\d{1,2})/.exec(text);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (!(month >= 1 && month <= 12 && day >= 1 && day <= 31)) return null;
+    return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+// 最近一次签到的本地日期；响应里没有 streak 记录时返回 null。
+export function streakLastCheckinFromMe(payload: unknown): string | null {
+    const promotions = asRecord(asRecord(payload)?.response)?.promotions;
+    if (!Array.isArray(promotions)) return null;
+    for (const item of promotions) {
+        const attributes = asRecord(asRecord(item)?.attributes);
+        if (attributes?.type !== STREAK_TYPE) continue;
+        return dateIdOfRewardsStamp(attributes.last_updated);
+    }
+    return null;
+}
 
 // 单轮最多提交次数，沿用原脚本的 11 次上限。服务端 max 更小的时候以服务端为准。
 export const READ_MAX_SUBMISSIONS = 11;
+
+// 连续多少次提交没有到账，就认定本周期已满、不再空转。
+// 每步之间是 15–20 秒，等到这个次数时积分已经结算完毕。
+export const READ_NO_CREDIT_LIMIT = 2;
 
 // 每次提交之间的随机间隔（原脚本 15–20 秒）。
 export const READ_DELAY_MIN_MS = 15000;
@@ -64,14 +110,16 @@ export interface ReadAuth {
 }
 
 // 一轮阅读的进度。这里有两个不同单位的数，任何时候都不能相加或直接比较：
-// - baseline / current / max 是服务端报的“积分进度”；
+// - max / credited 是服务端给的“积分”；
 // - submitted / claimed / target 是“本轮提交次数”与“单轮提交上限”。
-// 早期版本把 baseline + submitted 与 target 比较，于是 3 分被当成 3 次提交，
-// 一轮只提交 8 次就收工（服务器 27/30 却写“已完成”）。
+//
+// 判定完成只看 credited（本轮真的到账了多少分），不看 /dapi/me 里那份 offer 记录：
+// 那个 progress/complete 会长时间停在上一周期的满值（30/30、10/10、complete=true），
+// 即使当天只做了 3 次提交也照样报满。每次提交真正到账 3 分，只在 POST 响应的
+// activity.p 与 balance 上体现。
 export interface ReadRunProgress {
     runId: number;
-    // 起跑时服务器报的进度（积分）。
-    baseline: number;
+    // 本周期的积分目标（服务器报的 max，通常 30）。
     max: number;
     // 单轮提交次数上限，由 readTargetFor 算出，只用来封顶，不代表积分目标。
     target: number;
@@ -80,10 +128,12 @@ export interface ReadRunProgress {
     // 已经认领（正在提交或已提交）的步骤号，用于让定时器和兜底报警只跑一次。
     claimed: number;
     isReading: boolean;
-    // 最近一次读到的服务器积分进度；满值判定只看它和 max。
-    current: number;
-    // 连续多少次提交后服务器进度没有推进。用来避免空转到单轮上限。
-    stale: number;
+    // 本轮实际到账的积分，按每次提交响应里的点数累加。
+    credited: number;
+    // 连续多少次提交没有到账。到上限就说明本周期已满，不再空转。
+    noCredit: number;
+    // 最近一次读到的账号总分，用来给“到账”做兜底判断，也写进弹窗与诊断。
+    balance: number;
 }
 
 export interface ReadTaskInfo {
@@ -265,7 +315,7 @@ export function readAuthIsFresh(auth: ReadAuth | null | undefined): boolean {
     return expiresAt > Date.now() + 60000;
 }
 
-// 旧版本写下的记录没有 current/stale，判定处不能读到 undefined。
+// 旧版本写下的记录没有 credited/noCredit/balance，判定处不能读到 undefined。
 export function normalizedProgress(progress: ReadRunProgress | null): ReadRunProgress | null {
     if (!progress) return null;
     const count = (value: unknown): number => {
@@ -274,12 +324,12 @@ export function normalizedProgress(progress: ReadRunProgress | null): ReadRunPro
     };
     return {
         ...progress,
-        baseline: count(progress.baseline),
         max: count(progress.max),
         target: count(progress.target),
         submitted: count(progress.submitted),
         claimed: count(progress.claimed),
-        current: count(progress.current),
-        stale: count(progress.stale),
+        credited: count(progress.credited),
+        noCredit: count(progress.noCredit),
+        balance: count(progress.balance),
     };
 }

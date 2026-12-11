@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fakeBrowser } from 'wxt/testing';
-import { applyAuthCode, getReadAuth, getReadTask, patchReadAuth } from './readApi';
+import { applyAuthCode, getReadAuth, getReadTask, patchReadAuth, submitReadActivity } from './readApi';
 import {
     READ_API_BASE,
     READ_OFFER_ID,
@@ -106,5 +106,48 @@ describe('阅读任务接口层', () => {
         expect(auth?.refreshToken).toBeUndefined();
         expect(auth?.code).toBeUndefined();
         expect(auth?.lastError).toContain('not valid');
+    });
+
+    it('提交响应里的点数与总分就是到账凭据：判定不能看 offer 的进度', async () => {
+        await patchReadAuth({
+            refreshToken: 'rt',
+            accessToken: 'at',
+            accessTokenExpiresAt: Date.now() + 3600_000,
+        });
+        const posted: unknown[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+            posted.push(JSON.parse(String(init?.body ?? '{}')));
+            return jsonResponse({
+                response: {
+                    balance: 50105,
+                    activity: { type: 101, p: 3, q: 1, a: { offerid: READ_OFFER_ID } },
+                    isDuplicate: false,
+                },
+                code: 0,
+            });
+        }));
+
+        await expect(submitReadActivity()).resolves.toEqual({ awarded: 3, balance: 50105, duplicate: false });
+        expect(posted).toEqual([{
+            amount: 1,
+            country: 'cn',
+            id: expect.any(String),
+            type: 101,
+            attributes: { offerid: READ_OFFER_ID },
+            // 照 App 的请求补齐的两项。
+            risk_context: {},
+            channel: 'SAAndroid',
+        }]);
+    });
+
+    it('提交响应缺少点数时返回 null，交给调用方用总分差值判断', async () => {
+        await patchReadAuth({
+            refreshToken: 'rt',
+            accessToken: 'at',
+            accessTokenExpiresAt: Date.now() + 3600_000,
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ response: { isDuplicate: true }, code: 0 })));
+
+        await expect(submitReadActivity()).resolves.toEqual({ awarded: null, balance: null, duplicate: true });
     });
 });

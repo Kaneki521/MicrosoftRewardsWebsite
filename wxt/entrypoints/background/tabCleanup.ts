@@ -6,6 +6,7 @@ import { READ_ROUND_FALLBACK_MS } from '@/entrypoints/utils/readTask';
 import { endRun, recordResult } from './taskRun';
 import { finishSearch } from './searchRunner';
 import { finishRead } from './readRunner';
+import { finishCheckin } from './checkinRunner';
 import { CLEANUP_ALARM, ensureCleanupAlarm, isCleanupAlarm } from './cleanupAlarm';
 
 // Re-exported for the worker's alarm router and the tests that already import
@@ -98,6 +99,9 @@ async function settleDashboardIfGone(): Promise<void> {
     // held is over too.
     const stoppingSearch = stopping && run.search;
     const stoppingRead = stopping && run.read;
+    // 签到和阅读一样没有页面，也复用一个轮次期限：一次请求要么在几秒内回来，
+    // 要么 worker 已经死了，交给这里收尾。
+    const stoppingCheckin = stopping && run.checkin;
     // A search round is judged on the deadline its next step was due by: its
     // worker can die between opening a tab and arming that step, and nothing
     // else would ever end the record. That includes a round that also ran the
@@ -112,7 +116,8 @@ async function settleDashboardIfGone(): Promise<void> {
     // deadline — judging read then would abandon a healthy round.
     const readDeadline = run.readDeadline ?? roundStart(run) + READ_ROUND_FALLBACK_MS;
     const abandonedRead = Boolean(run.read) && !run.search && !stopping && readDeadline <= Date.now();
-    if (dashboardKinds.length === 0 && !stoppingSearch && !abandonedSearch && !stoppingRead && !abandonedRead) return;
+    const abandonedCheckin = Boolean(run.checkin) && !run.search && !stopping && readDeadline <= Date.now();
+    if (dashboardKinds.length === 0 && !stoppingSearch && !abandonedSearch && !stoppingRead && !abandonedRead && !stoppingCheckin && !abandonedCheckin) return;
 
     // The dashboard half still owns its page: if its own tab is alive and its
     // deadline has not passed, only the search half may be settled here.
@@ -142,6 +147,12 @@ async function settleDashboardIfGone(): Promise<void> {
         await finishRead(run.id, cancelled);
     } else if (abandonedRead) {
         await finishRead(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮阅读' });
+    }
+    // 签到没有报警和定时器可清，只需要把结果与轮次标记收掉。
+    if (stoppingCheckin) {
+        await finishCheckin(run.id, cancelled);
+    } else if (abandonedCheckin) {
+        await finishCheckin(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮签到' });
     }
 }
 

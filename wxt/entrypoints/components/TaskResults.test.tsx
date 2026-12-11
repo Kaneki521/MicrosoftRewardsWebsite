@@ -6,6 +6,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { fakeBrowser } from 'wxt/testing';
 import TaskResultsList from '@/entrypoints/components/TaskResults';
 import type { CommandReceipt, TaskResults } from '@/entrypoints/utils/runState';
+import type { ReadProgressView } from '@/entrypoints/hooks/useReadProgress';
+
+// 阅读行的实时进度视图，两个用例组共用。
+type View = ReadProgressView;
 
 // Same formatter the component uses, so the expected text matches whatever
 // timezone the test run is in.
@@ -315,7 +319,7 @@ describe('TaskResults 阅读任务行', () => {
     host.remove();
   });
 
-  function renderRead(readProgress: { isLoaded: boolean; runId: number | null; isReading: boolean; completed: number; target: number; max: number; progress: number }, readWaitingForSearch: boolean): void {
+  function renderRead(readProgress: View, readWaitingForSearch: boolean): void {
     act(() => {
       root.render(
         <TaskResultsList
@@ -330,7 +334,7 @@ describe('TaskResults 阅读任务行', () => {
   }
 
   it('等待搜索结束时显示待执行与等待说明', () => {
-    renderRead({ isLoaded: true, runId: 7, isReading: false, completed: 0, target: 11, max: 30, progress: 30 }, true);
+    renderRead({ isLoaded: true, runId: 7, isReading: false, submitted: 0, target: 11, max: 30, credited: 0, balance: 0 }, true);
 
     expect(host.textContent).toContain('待执行');
     expect(host.textContent).toContain('等待搜索任务结束');
@@ -338,20 +342,19 @@ describe('TaskResults 阅读任务行', () => {
     expect(host.querySelector('[role="progressbar"]')).toBeNull();
   });
 
-  it('提交中显示执行中、行内提交次数与服务器积分进度', () => {
-    renderRead({ isLoaded: true, runId: 7, isReading: true, completed: 3, target: 11, max: 30, progress: 9 }, false);
+  it('提交中显示执行中、行内提交次数与本轮到账积分', () => {
+    renderRead({ isLoaded: true, runId: 7, isReading: true, submitted: 3, target: 11, max: 30, credited: 9, balance: 50111 }, false);
 
     expect(host.textContent).toContain('执行中');
-    expect(host.textContent).toContain('3');
     expect(host.textContent).toContain('11');
-    // 提交次数与积分进度分开显示：进度条数的是次数，积分来自服务器。
-    expect(host.textContent).toContain('服务器进度 9/30');
+    // 提交次数与积分分开显示：进度条数的是次数，积分是本题真的到账。
+    expect(host.textContent).toContain('本轮到账 9 分（目标 30 分）');
     expect(host.querySelector('[role="progressbar"]')).not.toBeNull();
   });
 });
 
-// “已完成”也可能是服务器报的满值（跨日残留，或别处已经做完），扩展自身分辨
-// 不了；所以阅读的已完成行保留一个探测/强制重试入口，点它会真的提交一次。
+// 阅读的“已完成”只代表本轮观察到的到账，服务端可能还有余量（当天在别处读过一部分），
+// 所以已完成行保留入口：点一下继续提交，而不是只探一次。
 describe('TaskResults 阅读任务重试入口', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -375,12 +378,12 @@ describe('TaskResults 阅读任务重试入口', () => {
     });
   }
 
-  it('已完成的阅读行仍有探测按钮，按钮带文字且按 only: read 发起', async () => {
-    render({ read: { status: 'completed', reason: '阅读任务已完成：30/30（本轮仅探测提交 1 次）' } });
+  it('已完成的阅读行仍有入口，按钮写“继续”且按 only: read 发起', async () => {
+    render({ read: { status: 'completed', reason: '阅读任务已完成：本轮到账 30 分（提交 10 次）' } });
     const button = host.querySelector<HTMLButtonElement>('.task-retry');
     expect(button).not.toBeNull();
-    expect(button?.getAttribute('aria-label')).toContain('重新核对阅读任务');
-    expect(button?.textContent).toContain('核对');
+    expect(button?.getAttribute('aria-label')).toContain('继续跑阅读任务');
+    expect(button?.textContent).toContain('继续');
     vi.spyOn(fakeBrowser.runtime, 'sendMessage').mockResolvedValue({ accepted: true } as never);
 
     await act(async () => {
@@ -390,17 +393,36 @@ describe('TaskResults 阅读任务重试入口', () => {
     expect(fakeBrowser.runtime.sendMessage).toHaveBeenCalledWith({ action: 'popup', only: ['read'] });
   });
 
-  it('待确认的阅读行按钮文字是重试，不叫核对', () => {
-    render({ read: { status: 'unconfirmed', reason: '已提交 11 次，服务器进度停在 11/30' } });
+  it('待确认的阅读行按钮文字是重试，不是继续', () => {
+    render({ read: { status: 'unconfirmed', reason: '已提交 11 次（单轮上限 11 次），本轮到账 11 分' } });
     const button = host.querySelector<HTMLButtonElement>('.task-retry');
     expect(button?.textContent).toContain('重试');
-    expect(button?.textContent).not.toContain('核对');
+    expect(button?.textContent).not.toContain('继续');
   });
 
-  it('已完成的搜索行没有探测按钮', () => {
+  it('已完成的搜索行没有入口', () => {
     render({ search: { status: 'completed', reason: '搜索已完成' } });
     expect(host.querySelector('.task-retry')).toBeNull();
-    expect(host.textContent).not.toContain('核对');
+  });
+
+  it('已签到的每日签到行仍有强制重试按钮，文字是「签到」', async () => {
+    render({ checkin: { status: 'completed', reason: '已签到：+5 分（账号总分 6874）' } });
+    const button = host.querySelector<HTMLButtonElement>('.task-retry');
+    expect(button).not.toBeNull();
+    expect(button?.getAttribute('aria-label')).toContain('强制重试签到');
+    expect(button?.textContent).toContain('签到');
+    vi.spyOn(fakeBrowser.runtime, 'sendMessage').mockResolvedValue({ accepted: true } as never);
+
+    await act(async () => {
+      button!.click();
+    });
+
+    expect(fakeBrowser.runtime.sendMessage).toHaveBeenCalledWith({ action: 'popup', only: ['checkin'] });
+  });
+
+  it('无需执行的签到行也有强制重试按钮', () => {
+    render({ checkin: { status: 'not-needed', reason: '服务端显示今天已经签到过了' } });
+    expect(host.querySelector('.task-retry')).not.toBeNull();
   });
 
   it('重试运行期间不给按钮，避免重复提交', () => {
@@ -408,27 +430,27 @@ describe('TaskResults 阅读任务重试入口', () => {
     expect(host.querySelector('.task-retry')).toBeNull();
   });
 
-  function renderWithProgress(results: TaskResults, progress: { isLoaded: boolean; runId: number | null; isReading: boolean; completed: number; target: number; max: number; progress: number }, runId: number): void {
+  function renderWithProgress(results: TaskResults, progress: View, runId: number): void {
     act(() => {
       root.render(<TaskResultsList results={results} isRunning={false} runId={runId} readProgress={progress} />);
     });
   }
 
-  it('已完成的阅读行给出本轮提交次数与服务器进度，避免 11 次被读成 30 分', () => {
+  it('已完成的阅读行给出本轮提交次数与到账积分，避免次数被读成分数', () => {
     renderWithProgress(
-      { read: { status: 'completed', runId: 7, reason: '阅读任务已完成：30/30' } },
-      { isLoaded: true, runId: 7, isReading: false, completed: 9, target: 11, max: 30, progress: 30 },
+      { read: { status: 'completed', runId: 7, reason: '阅读任务已完成：本轮到账 30 分（提交 10 次）' } },
+      { isLoaded: true, runId: 7, isReading: false, submitted: 10, target: 11, max: 30, credited: 30, balance: 50132 },
       7
     );
 
-    expect(host.textContent).toContain('本轮提交 9 次');
-    expect(host.textContent).toContain('服务器进度 30/30');
+    expect(host.textContent).toContain('本轮提交 10 次');
+    expect(host.textContent).toContain('到账 30 分');
   });
 
   it('进度记录属于别的轮次时不配对，不贴别轮次数', () => {
     renderWithProgress(
-      { read: { status: 'completed', runId: 7, reason: '阅读任务已完成：30/30' } },
-      { isLoaded: true, runId: 6, isReading: false, completed: 11, target: 11, max: 30, progress: 30 },
+      { read: { status: 'completed', runId: 7, reason: '阅读任务已完成：本轮到账 30 分（提交 10 次）' } },
+      { isLoaded: true, runId: 6, isReading: false, submitted: 11, target: 11, max: 30, credited: 30, balance: 50132 },
       7
     );
 

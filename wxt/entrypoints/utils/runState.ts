@@ -4,7 +4,7 @@
 
 // The tasks a round can run. Kept as one list so every loop over "all tasks"
 // (round records, result rows, retries, diagnostics) grows together.
-export const TASK_KINDS = ['search', 'daily', 'claim', 'read'] as const;
+export const TASK_KINDS = ['search', 'daily', 'claim', 'read', 'checkin'] as const;
 
 export type TaskKind = (typeof TASK_KINDS)[number];
 
@@ -53,6 +53,8 @@ export interface TaskRunState {
     // no tab. Optional because records written before the task existed, and
     // tests that only care about the other tasks, have no such flag.
     read?: boolean;
+    // 每日签到只发一次接口请求，不占标签页。可选原因同 read：旧记录没有这个标志。
+    checkin?: boolean;
     // When the round started. The fallback deadline for a round whose dashboard
     // tab was never recorded (the create failed, or the worker died in the gap),
     // so a sweep cannot mistake a just-started round for an abandoned one.
@@ -111,6 +113,7 @@ export type TaskAttempts = {
     daily?: string;
     claim?: string;
     read?: string;
+    checkin?: string;
 };
 
 // Which round recorded the attempt above. A round abandoned before the task

@@ -15,10 +15,12 @@ import ManualClaimButton from '@/entrypoints/components/ManualClaimButton';
 import SearchProgressBar from '@/entrypoints/components/SearchProgressBar';
 import TaskResultsList from '@/entrypoints/components/TaskResults';
 import DiagnosticsPanel from '@/entrypoints/components/DiagnosticsPanel';
+import DailyPointsSummary from '@/entrypoints/components/DailyPointsSummary';
 import ReadAuthPanel from '@/entrypoints/components/ReadAuthPanel';
 import Icon from '@/entrypoints/components/Icon';
 import { useReadAuth } from '@/entrypoints/hooks/useReadAuth';
 import { useReadProgress } from '@/entrypoints/hooks/useReadProgress';
+import { useDailyPoints } from '@/entrypoints/hooks/useDailyPoints';
 import { combinedLoad, combinedSave, countNeedsHandling, nextRoundSummary, resultsOfRound, statusView } from './status';
 
 // The fork's own Chinese README, not the upstream one: the behaviour documented
@@ -32,6 +34,7 @@ const ATTEMPT_LABELS: Record<TaskKind, string> = {
     daily: '每日活动',
     claim: '领取积分',
     read: '阅读任务',
+    checkin: '每日签到',
 };
 
 function App() {
@@ -43,6 +46,7 @@ function App() {
     const openFirstStore = useStorage<boolean>('openFirstResult', DEFAULTS.openFirstResult, StorageValues.SYNC);
     const claimStore = useStorage<boolean>('claimPoints', DEFAULTS.claimPoints, StorageValues.SYNC);
     const autoReadStore = useStorage<boolean>('autoRead', DEFAULTS.autoRead, StorageValues.SYNC);
+    const autoCheckinStore = useStorage<boolean>('autoCheckin', DEFAULTS.autoCheckin, StorageValues.SYNC);
     const readDelayStore = useStorage<number>('readDelay', DEFAULTS.readDelay, StorageValues.SYNC);
     const autoRunStore = useStorage<boolean>('autoRunEnabled', DEFAULTS.autoRunEnabled, StorageValues.SYNC);
     const autoRunDelayStore = useStorage<number>('autoRunDelay', DEFAULTS.autoRunDelay, StorageValues.SYNC);
@@ -61,6 +65,8 @@ function App() {
     const claimPoints = claimStore.value;
     const setClaimPoints = claimStore.setValue;
     const autoRead = autoReadStore.value;
+    const autoCheckin = autoCheckinStore.value;
+    const setAutoCheckin = autoCheckinStore.setValue;
     const setAutoRead = autoReadStore.setValue;
     const readDelayStored = readDelayStore.value;
     const setReadDelay = readDelayStore.setValue;
@@ -80,6 +86,7 @@ function App() {
     const { isLoaded, isSearching, completed, total, isRunning, phase, runId, results } = useSearchProgress();
     const readAuth = useReadAuth();
     const readProgress = useReadProgress();
+    const dailyPoints = useDailyPoints();
 
     const searches = clampSetting('searches', searchesStored);
     const timeout = clampSetting('timeout', timeoutStored);
@@ -169,7 +176,7 @@ function App() {
     const hasResults = isLoaded && (results.search || results.daily || results.claim);
     // "开始任务" needs at least one task selected. Auto-run is a separate switch:
     // off only means the alarm and startup will not start a round.
-    const hasTaskSelected = active || autoDaily || claimPoints || autoRead;
+    const hasTaskSelected = active || autoDaily || claimPoints || autoRead || autoCheckin;
     const isStopping = phase === 'stopping' || stopRequested;
 
     // Gaps this short are honoured, but whether Microsoft credits them cannot
@@ -179,7 +186,7 @@ function App() {
 
     const status = statusView({ isLoaded, isStopping, isRunning, results });
     const handlingCount = countNeedsHandling(results);
-    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, readDelayStore, autoRunStore, autoRunDelayStore];
+    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, autoCheckinStore, readDelayStore, autoRunStore, autoRunDelayStore];
     const saveState = combinedSave(bindings.map((binding) => binding.saveState));
     const loadState = combinedLoad(bindings.map((binding) => binding.loadState));
     // Starting a round uses the values on screen, so it waits until every
@@ -266,6 +273,7 @@ function App() {
                             <TaskTile id="autoDaily" label="完成每日活动" checked={autoDaily} onChange={setAutoDaily} disabled={settingsUnreadable} />
                             <TaskTile id="claimPoints" label="领取积分" checked={claimPoints} onChange={setClaimPoints} disabled={settingsUnreadable} />
                             <TaskTile id="autoRead" label="完成阅读任务" checked={autoRead} onChange={setAutoRead} disabled={settingsUnreadable} />
+                        <TaskTile id="autoCheckin" label="每日签到" checked={autoCheckin} onChange={setAutoCheckin} disabled={settingsUnreadable} />
                         </div>
                     </section>
                 </div>
@@ -381,7 +389,7 @@ function App() {
                 <p className="round-note">
                     {isRunning
                         ? runningSummary(resultsOfRound(results, runId), displaySearches, displayTimeout)
-                        : nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, searches, timeout })}
+                        : nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, searches, timeout })}
                 </p>
                 {settingsDirtyWhileRunning && (
                     <p className="field-note" role="status">设置将用于下一轮任务。</p>
@@ -423,6 +431,8 @@ function App() {
                         readDelaySeconds={readDelay}
                         readWaitingForSearch={isRunning && results.search?.status === 'running'}
                     />
+                    {/* 任务进度最下面一条：今天账号实际增加了多少分（用总分差值算）。 */}
+                    <DailyPointsSummary points={dailyPoints} visible={!isRunning} />
                 </section>
             )}
 
@@ -444,7 +454,7 @@ function App() {
                 <button type="button" className="advanced-row" onClick={() => setShowSettings(true)}>
                     <span className="advanced-text">
                         <span className="advanced-title">高级设置</span>
-                        <span className="advanced-sub">{nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, searches, timeout })}</span>
+                        <span className="advanced-sub">{nextRoundSummary({ search: active, daily: autoDaily, claim: claimPoints, read: autoRead, checkin: autoCheckin, searches, timeout })}</span>
                     </span>
                     <Icon name="chevron-right" />
                 </button>

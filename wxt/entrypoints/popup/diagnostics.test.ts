@@ -200,9 +200,9 @@ describe('buildDiagnosticReport 脱敏', () => {
 });
 
 describe('buildDiagnosticReport 阅读任务', () => {
-    it('导出本轮提交次数、服务器进度与命中记录条数', () => {
+    it('导出本轮提交次数、到账积分与命中记录条数', () => {
         const report = buildDiagnosticReport({
-            extensionVersion: '3.1.6',
+            extensionVersion: '3.1.8',
             userAgent: 'ua',
             now: NOW,
             run: null,
@@ -212,13 +212,13 @@ describe('buildDiagnosticReport 阅读任务', () => {
             scheduleNotedAt: null,
             readProgress: {
                 runId: 7,
-                baseline: 3,
                 max: 30,
                 target: 11,
                 submitted: 8,
                 claimed: 8,
-                current: 27,
-                stale: 0,
+                credited: 21,
+                noCredit: 0,
+                balance: 50123,
                 isReading: true,
             },
             readOffers: {
@@ -234,13 +234,13 @@ describe('buildDiagnosticReport 阅读任务', () => {
 
         expect(report.read).toEqual({
             runId: 7,
-            baseline: 3,
             max: 30,
-            current: 27,
+            credited: 21,
+            balance: 50123,
             submitted: 8,
             claimed: 8,
             target: 11,
-            stale: 0,
+            noCredit: 0,
             isReading: true,
         });
         expect(report.readOffers).toEqual({

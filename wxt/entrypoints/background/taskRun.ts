@@ -2,6 +2,7 @@ import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/h
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { READ_PROGRESS_KEY, type ReadRunProgress } from '@/entrypoints/utils/readTask';
 import { ensureCleanupAlarm } from './cleanupAlarm';
+import { refreshDailyBalance } from './readApi';
 import {
     ATTEMPTS_KEY,
     ATTEMPT_RUNS_KEY,
@@ -154,6 +155,11 @@ function taskHadStarted(
             return state.dashboardStartedAt != null || state.dashboardTabId != null;
         case 'read':
             return readProgress?.runId === state.id;
+        case 'checkin':
+            // 签到只有一次请求，没有分步记录可以当作“已开始”的证据。真的发出去了
+            // 就会落下结果，这里只会走到“还没开始就已经被放弃”的情况——按未执行
+            // 处理并回滚当天尝试，让后续检查还能重来。
+            return false;
     }
 }
 
@@ -211,6 +217,7 @@ export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: nu
             daily: kinds.includes('daily'),
             claim: kinds.includes('claim'),
             read: kinds.includes('read'),
+            checkin: kinds.includes('checkin'),
             startedAt: Date.now(),
         });
         await setStorageItems({
@@ -238,8 +245,14 @@ export function endRun(runId: number, kind: TaskKind): Promise<void> {
         const state = await read();
         if (!state || state.id !== runId) return;
         state[kind] = false;
-        if (!state.search && !state.daily && !state.claim && !state.read) await write(null);
-        else await write(state);
+        if (!state.search && !state.daily && !state.claim && !state.read && !state.checkin) {
+            await write(null);
+            // 这一轮全部结束：刷新一次账号总分，供「今日积分」统计收尾。
+            // 失败不影响任何结果（未授权、网络问题都会被吞掉）。
+            void refreshDailyBalance();
+        } else {
+            await write(state);
+        }
     });
 }
 

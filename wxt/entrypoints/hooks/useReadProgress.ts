@@ -10,14 +10,25 @@ export interface ReadProgressView {
     runId: number | null;
     isReading: boolean;
     // 本轮已确认的提交次数（不是积分）。上限是单轮提交次数，不是积分目标。
-    completed: number;
+    submitted: number;
     target: number;
+    // 本周期的积分目标（服务器报的 max，通常 30）与本轮实际到账积分。
     max: number;
-    // 最近一次读到的服务端积分进度，用来在结果行显示“服务器 X/Y”。
-    progress: number;
+    credited: number;
+    // 最近一次提交后的账号总分，0 表示还没读到。
+    balance: number;
 }
 
-const INITIAL: ReadProgressView = { isLoaded: false, runId: null, isReading: false, completed: 0, target: 0, max: 0, progress: 0 };
+const INITIAL: ReadProgressView = {
+    isLoaded: false,
+    runId: null,
+    isReading: false,
+    submitted: 0,
+    target: 0,
+    max: 0,
+    credited: 0,
+    balance: 0,
+};
 
 function toView(progress: ReadRunProgress | null): ReadProgressView {
     if (!progress) return { ...INITIAL, isLoaded: true };
@@ -25,11 +36,12 @@ function toView(progress: ReadRunProgress | null): ReadProgressView {
         isLoaded: true,
         runId: Number.isFinite(Number(progress.runId)) ? Number(progress.runId) : null,
         isReading: Boolean(progress.isReading),
-        // 只数提交次数：把 baseline（积分）加进来会让进度条把 3 分显示成 3 次提交。
-        completed: Math.max(0, Number(progress.submitted) || 0),
+        // 只数提交次数：把积分混进来会让进度条把 3 分显示成 3 次提交。
+        submitted: Math.max(0, Number(progress.submitted) || 0),
         target: Math.max(0, Number(progress.target) || 0),
         max: Math.max(0, Number(progress.max) || 0),
-        progress: Math.max(0, Number(progress.current) || 0),
+        credited: Math.max(0, Number(progress.credited) || 0),
+        balance: Math.max(0, Number(progress.balance) || 0),
     };
 }
 

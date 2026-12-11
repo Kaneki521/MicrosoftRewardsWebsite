@@ -11,14 +11,20 @@
 
 import { getStorageItem, setStorageItem } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
+import { recordBalance } from './dailyPoints';
 import {
+    CHECKIN_ACTIVITY_TYPE,
+    READ_ACTIVITY_TYPE,
     READ_API_BASE,
     READ_APP_ID,
     READ_AUTH_KEY,
     READ_CLIENT_ID,
     READ_COUNTRY,
+    READ_FLIGHTS,
+    READ_LANGUAGE,
     READ_OFFER_ID,
     READ_OFFERS_KEY,
+    READ_PARTNER_ID,
     READ_REDIRECT_URI,
     READ_REQUEST_TIMEOUT_MS,
     READ_SCOPE,
@@ -29,6 +35,7 @@ import {
     readAuthIsFresh,
     readOffersFromMe,
     readTaskFromMe,
+    streakLastCheckinFromMe,
     type ReadAuth,
     type ReadOfferSnapshot,
     type ReadTaskInfo,
@@ -282,6 +289,12 @@ function apiHeaders(token: string, json: boolean): Record<string, string> {
         'X-Rewards-AppId': READ_APP_ID,
         'X-Rewards-IsMobile': 'true',
         ...(json ? { 'Content-Type': 'application/json', 'X-Rewards-Country': READ_COUNTRY } : {}),
+        // 这三项来自手机 App 的真实请求（HAR）：partnerid 标明调用方，
+        // language 与 flights 是 App 侧的功能标记。缺了它们目前也能提交成功，
+        // 但补上更贴近 App 的行为。
+        'X-Rewards-PartnerId': READ_PARTNER_ID,
+        'X-Rewards-Language': READ_LANGUAGE,
+        'X-Rewards-Flights': READ_FLIGHTS,
     };
 }
 
@@ -312,13 +325,36 @@ async function rewardsRequest(path: string, init: RequestInit = {}): Promise<unk
 }
 
 export async function getRewardsMe(): Promise<unknown> {
-    const payload = await rewardsRequest('/me?channel=SAAndroid&options=613', { method: 'GET' });
+    // options=612 与手机 App 一致，比 613 多返回两条 offer（含签到相关的
+    // DailyCheckIn_Parent_PuzzleOffer）。
+    const payload = await rewardsRequest('/me?channel=SAAndroid&options=612', { method: 'GET' });
     // A 200 that is not JSON is a login/consent page or a changed endpoint, not
     // an account without the offer. Say so instead of reporting "no task".
     if (payload == null || typeof payload !== 'object') {
         throw new ReadApiError('Rewards 接口返回的不是 JSON，请检查授权或稍后重试');
     }
+    // 每次读到总分都顺手记下：今日积分统计只认这个数字。
+    await recordBalance(balanceOfMe(payload)).catch(() => {});
     return payload;
+}
+
+// 最近一次签到的本地日期，取自 streak 记录（签到 offer 本身的字段永远不更新）。
+export async function getStreakLastCheckin(): Promise<string | null> {
+    return streakLastCheckinFromMe(await getRewardsMe());
+}
+
+// 轮次收尾后刷新一次总分：搜索、每日活动这类任务不返回 balance，
+// 只有这里读一次，今日积分统计才完整。失败不影响任务结果。
+export async function refreshDailyBalance(): Promise<void> {
+    try {
+        await getRewardsMe();
+    } catch {
+        // 未授权或网络失败：统计保留上一次读到的数字。
+    }
+}
+
+function balanceOfMe(payload: unknown): number | null {
+    return countField(field(payload, 'response'), 'balance');
 }
 
 export async function getReadTask(): Promise<ReadTaskInfo | null> {
@@ -345,18 +381,63 @@ async function recordReadOffers(payload: unknown): Promise<void> {
     }
 }
 
+// 一次提交换来的真实结果。判定完成只认这里的数字：
+// /dapi/me 里那份 offer 记录会停在上一周期（progress 30/30、complete true），
+// 哪怕当天一次都没做；而 POST 响应里的 activity.p / balance 是这次提交的实账。
+export interface ReadSubmitResult {
+    // 本次实际到账的积分（响应里的 activity.p）；读不到时为 null。
+    awarded: number | null;
+    // 提交后的账号总分（响应里的 balance）；读不到时为 null。
+    balance: number | null;
+    // 服务端认为这次提交是重复的（同一个 id 再提交一次）。
+    duplicate: boolean;
+}
+
 // 一次阅读提交。id 是幂等键，必须每次新生成；offer 与 country 要和请求头一致。
-export async function submitReadActivity(): Promise<void> {
-    await rewardsRequest('/me/activities', {
+export async function submitReadActivity(): Promise<ReadSubmitResult> {
+    return submitActivity({
+        amount: 1,
+        country: READ_COUNTRY,
+        type: READ_ACTIVITY_TYPE,
+        attributes: { offerid: READ_OFFER_ID },
+    });
+}
+
+// 一次每日签到。抓包确认：与阅读同一个端点，type=103、attributes 为空，
+// 每次成功的返回里 activity.p 就是本次到账（周内第 1、2 天各 5 分）。
+export async function submitCheckin(): Promise<ReadSubmitResult> {
+    return submitActivity({ amount: 1, country: READ_COUNTRY, type: CHECKIN_ACTIVITY_TYPE, attributes: {} });
+}
+
+// 两种活动共用的提交体。risk_context 与 channel 也照 App 的请求补齐；
+// id 每次新生成，作为幂等键。
+async function submitActivity(activity: {
+    amount: number;
+    country: string;
+    type: number;
+    attributes: Record<string, string>;
+}): Promise<ReadSubmitResult> {
+    const payload = await rewardsRequest('/me/activities', {
         method: 'POST',
         body: JSON.stringify({
-            amount: 1,
-            country: READ_COUNTRY,
+            ...activity,
             id: uuid(),
-            type: 101,
-            attributes: { offerid: READ_OFFER_ID },
+            risk_context: {},
+            channel: 'SAAndroid',
         }),
     });
+    // 200 也可能什么都没给：那时按“无法判断”返回 null，由调用方用总分差值兜底。
+    const response = field(payload, 'response');
+    return {
+        awarded: countField(field(response, 'activity'), 'p'),
+        balance: countField(response, 'balance'),
+        duplicate: field(response, 'isDuplicate') === true,
+    };
+}
+
+function countField(source: unknown, key: string): number | null {
+    const value = Number(field(source, key));
+    return Number.isFinite(value) ? Math.trunc(value) : null;
 }
 
 // crypto.randomUUID 在 Firefox 95 之前没有；manifest 的 strict_min_version 是

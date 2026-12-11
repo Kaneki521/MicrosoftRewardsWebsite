@@ -156,6 +156,18 @@ describe('runRewards', () => {
     expect(await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL)).toBeNull();
   });
 
+  it('runs the check-in task alone when it is the only one selected', async () => {
+    await seed({ active: false, autoDaily: false, claimPoints: false, autoRead: false, autoCheckin: true });
+
+    const receipt = await runRewards();
+    await flushPendingWork();
+
+    expect(receipt).toEqual({ accepted: true });
+    // 测试里没有存储授权，签到会立刻以“未授权”结束——只关心它确实被这一轮安排了。
+    const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+    expect(results?.checkin?.reason).toContain('未授权');
+  });
+
   it('opens no dashboard when "Daily set" is off, but still searches', async () => {
     const urls = trackCreatedTabs();
     await seed({ autoDaily: false });
