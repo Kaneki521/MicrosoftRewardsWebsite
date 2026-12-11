@@ -317,6 +317,31 @@ export async function scheduleNextStep(runId: number, step: number): Promise<voi
     }
 }
 
+// 浏览器重启后的续跑：不在本轮进度丢失时重来，而是接着下一次该跑的步骤。
+// 重启会清掉报警与定时器（并顺手把 isReading 放下），但进度记录还在，所以按
+// claimed + 1 重新排一步，并把「正在阅读」重新立起来；只有这一轮从未开始、
+// 找不到本轮进度记录时，才从头开始。
+export async function resumeReading(runId: number): Promise<void> {
+    const run = await currentRun();
+    if (!run || run.id !== runId || run.phase !== 'running' || !run.read) return;
+
+    const state = await readProgress();
+    if (!state || state.runId !== runId) {
+        await startReading(runId);
+        return;
+    }
+    // 上一次已经把提交次数用完：没有下一步可跑，按待确认收尾。
+    if (state.claimed >= state.target) {
+        await finishRead(runId, {
+            status: 'unconfirmed',
+            reason: `重开浏览器前已提交 ${state.submitted} 次（单轮上限 ${state.target} 次），本轮到账 ${state.credited} 分`,
+        });
+        return;
+    }
+    await writeProgress({ ...state, isReading: true });
+    await scheduleNextStep(runId, state.claimed + 1);
+}
+
 export async function handleReadAlarm(alarm: { name: string }): Promise<void> {
     if (!isReadAlarm(alarm.name)) return;
     const target = parseReadAlarm(alarm.name);

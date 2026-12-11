@@ -55,6 +55,18 @@ export async function startSearches(runId: number, config: RunConfig, windowId?:
     await runSearchStep(runId, 1, config, windowId);
 }
 
+// 浏览器重启后的续跑：从已经完成的次数往后接着开，不从头开始。
+// 重启前记下的搜索进度（opened）是本轮真实的成果，重跑一遍只会多开无用的标签。
+export async function resumeSearches(runId: number, config: RunConfig, windowId?: number): Promise<void> {
+    const progress = await readProgress();
+    const opened = progress?.opened ?? 0;
+    if (!shouldOpenMore(opened, config.searches)) {
+        await finishSearch(runId, { status: 'completed' });
+        return;
+    }
+    await runSearchStep(runId, opened + 1, config, windowId);
+}
+
 export async function handleAlarmStep(alarm: { name: string }): Promise<void> {
     if (!isSearchAlarm(alarm.name)) return;
     const target = parseSearchAlarm(alarm.name);

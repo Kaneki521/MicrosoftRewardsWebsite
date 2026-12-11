@@ -249,7 +249,7 @@ export function endRun(runId: number, kind: TaskKind): Promise<void> {
         const state = await read();
         if (!state || state.id !== runId) return;
         state[kind] = false;
-        if (!state.search && !state.daily && !state.claim && !state.read && !state.checkin) {
+        if (!state.search && !state.daily && !state.claim && !state.read && !state.checkin && !state.offers) {
             await write(null);
             // 这一轮全部结束：刷新一次账号总分，供「今日积分」统计收尾。
             // 失败不影响任何结果（未授权、网络问题都会被吞掉）。

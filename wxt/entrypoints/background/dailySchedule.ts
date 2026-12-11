@@ -11,6 +11,7 @@ import { finishSearch, startSearches, stopSearches } from './searchRunner';
 import { finishRead, startReading, stopReading } from './readRunner';
 import { finishCheckin, startCheckin } from './checkinRunner';
 import { finishOffers, openOffers } from './offersRunner';
+import { resumeStaleRound } from './resumeRunner';
 import { clearTrackedTabsBefore } from './tabCleanup';
 import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeAttempt, revokeSearchGrants, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
@@ -365,23 +366,20 @@ export async function handleStartup(): Promise<void> {
     const sessionStartedAt = Number.isFinite(origin) && origin > 0 ? Math.floor(origin) : WORKER_STARTED_AT;
     const existing = await currentRun();
     const staleRun = existing != null && runStartedAt(existing) < sessionStartedAt;
+    // 上一轮是否还能接着做。重启不再把整轮判为中断然后重开：搜索与阅读从断点
+    // 继续，一天只做一次的任务（每日活动等）按结果待确认收下、当天不重做。
+    let resumed = false;
     if (staleRun && existing) {
-        // Hold new rounds out while the old one is closed, otherwise a start
+        // Hold new rounds out while the old one is settled, otherwise a start
         // that slips in after the old record ends could lose the alarms this
         // cleanup is about to clear.
         beginStartupCleanup();
         try {
-            // A search run never survives a browser restart. Alarms outlive the
-            // session and would resume opening Bing tabs on their own, and the
-            // local run record outlives it too: leaving that record as
-            // `running` would make today's automatic start join a round whose
-            // tabs are gone.
-            await stopSearches();
-            // Reading has no tab to close, only alarms and a short timer; a
-            // restart invalidates both, and its progress record is settled by
-            // abandonRun.
-            await stopReading();
-            await abandonRun('浏览器已重启，未能确认结果', { runId: existing.id, sessionStartedAt });
+            resumed = await resumeStaleRound(existing);
+        } catch {
+            // 续跑本身出错时退回原来的收尾方式，别让记录一直挂着挡住后续启动。
+            await abandonRun('浏览器已重启，未能确认结果', { runId: existing.id, sessionStartedAt }).catch(() => {});
+            resumed = false;
         } finally {
             endStartupCleanup();
         }
@@ -394,6 +392,8 @@ export async function handleStartup(): Promise<void> {
     // issued, so a reused tab id cannot inherit an old permission.
     await clearSearchGrantsBefore(sessionStartedAt);
     const s = await getStorageItems(['autoRunEnabled'], StorageValues.SYNC);
-    if (s.autoRunEnabled ?? DEFAULTS.autoRunEnabled) await checkLastOpened();
+    // 已经续跑的一轮不必再触发一轮新的自动检查：它此刻就在跑，而且今天已经做过
+    // 的活动不该再被安排一次。
+    if (!resumed && (s.autoRunEnabled ?? DEFAULTS.autoRunEnabled)) await checkLastOpened();
     await scheduleDailyCheckAlarm();
 }
