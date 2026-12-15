@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULTS, clampSetting, matchingSearchPreset, parseSettingInput } from './settings';
+import { DEFAULTS, HOUR_SETTING_LIMITS, clampHourSetting, clampSetting, matchingSearchPreset, parseSettingInput } from './settings';
 
 describe('parseSettingInput', () => {
   it('accepts an integer inside each range, including the documented zeros', () => {
@@ -36,6 +36,33 @@ describe('matchingSearchPreset', () => {
     expect(matchingSearchPreset(30)).toBeNull();
     expect(matchingSearchPreset(1)).toBeNull();
   });
+});
+
+describe('小时设置：开始时刻与检查间隔', () => {
+    it('默认是 7 点开始、每 6 小时一次', () => {
+        expect(DEFAULTS.autoStartHour).toBe(7);
+        expect(DEFAULTS.autoIntervalHours).toBe(6);
+    });
+
+    it('开始时刻 0～23、间隔 1～24，越界的不接受', () => {
+        expect(parseSettingInput('autoStartHour', '0')).toBe(0);
+        expect(parseSettingInput('autoStartHour', '23')).toBe(23);
+        expect(parseSettingInput('autoStartHour', '24')).toBeNull();
+        expect(parseSettingInput('autoIntervalHours', '1')).toBe(1);
+        expect(parseSettingInput('autoIntervalHours', '24')).toBe(24);
+        expect(parseSettingInput('autoIntervalHours', '0')).toBeNull();
+        expect(parseSettingInput('autoIntervalHours', '1.5')).toBeNull();
+    });
+
+    it('存的值越界或缺失时回到默认值', () => {
+        expect(clampHourSetting('autoStartHour', 25)).toBe(7);
+        expect(clampHourSetting('autoStartHour', -1)).toBe(7);
+        expect(clampHourSetting('autoIntervalHours', 0)).toBe(6);
+        expect(clampHourSetting('autoIntervalHours', undefined)).toBe(6);
+        // 0 点开始是合法的：等于不限时段。
+        expect(clampHourSetting('autoStartHour', 0)).toBe(0);
+        expect(HOUR_SETTING_LIMITS.autoStartHour).toEqual({ min: 0, max: 23 });
+    });
 });
 
 describe('clampSetting', () => {

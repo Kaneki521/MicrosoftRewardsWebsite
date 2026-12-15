@@ -5,6 +5,8 @@ import {
     handleInstallOrUpdate,
     handleStartup,
     isDailyCheckAlarm,
+    isMorningCheckAlarm,
+    handleMorningCheckAlarm,
     runRewards,
     scheduleDailyCheckAlarm,
     stopRewards,
@@ -13,6 +15,7 @@ import {
 import { migrateRunState } from './background/stateMigration';
 import { handleAlarmStep, mayOpenFirstResult, watchSearchesToggle } from './background/searchRunner';
 import { cancelReading, clearReadProgress, handleReadAlarm, handleReadStartAlarm } from './background/readRunner';
+import { handleOffersWatch, isOffersWatchAlarm } from './background/offersRunner';
 import { applyAuthCode, clearReadAuth, patchReadAuth, validateReadAccess } from './background/readApi';
 import { isCleanupAlarm, sweepStaleTabs } from './background/tabCleanup';
 import { TASK_KINDS, type TaskKind } from './utils/runState';
@@ -160,6 +163,8 @@ export default defineBackground(() => {
     browser.alarms.onAlarm.addListener((alarm) => {
         if (isCleanupAlarm(alarm.name)) void sweepStaleTabs();
         else if (isDailyCheckAlarm(alarm.name)) void handleDailyCheckAlarm(alarm);
+        else if (isMorningCheckAlarm(alarm.name)) void handleMorningCheckAlarm(alarm);
+        else if (isOffersWatchAlarm(alarm.name)) void handleOffersWatch(alarm);
         else if (isReadStartAlarm(alarm.name)) void handleReadStartAlarm(alarm);
         else if (isReadAlarm(alarm.name)) void handleReadAlarm(alarm);
         else void handleAlarmStep(alarm);

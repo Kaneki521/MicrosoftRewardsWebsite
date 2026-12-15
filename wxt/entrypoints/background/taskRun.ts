@@ -2,6 +2,7 @@ import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/h
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { READ_PROGRESS_KEY, type ReadRunProgress } from '@/entrypoints/utils/readTask';
 import { ensureCleanupAlarm } from './cleanupAlarm';
+import { logEvent } from '@/entrypoints/utils/debugLog';
 import { refreshDailyBalance } from './readApi';
 import {
     ATTEMPTS_KEY,
@@ -14,6 +15,7 @@ import {
     SEARCH_GRANTS_KEY,
     STEP_KEY,
     TASK_KINDS,
+    orderedTaskStages,
     runStartedAt,
     type CommandReceipt,
     type RunConfig,
@@ -44,6 +46,25 @@ export function beginStartupCleanup(): void {
 
 export function endStartupCleanup(): void {
     startupCleanup = false;
+}
+
+// 一项任务收尾后由 dailySchedule 注册的“启动下一阶段”回调。放在这里是为了
+// 避免 taskRun 反向依赖各执行器（会形成循环导入）。startupCleanup 期间不回调，
+// 重启续跑由 handleStartup 自己决定下一项。
+type RoundProgressHandler = (runId: number) => void;
+let roundProgressHandler: RoundProgressHandler | undefined;
+
+export function setRoundProgressHandler(handler: RoundProgressHandler): void {
+    roundProgressHandler = handler;
+}
+
+function notifyRoundProgress(runId: number): void {
+    if (startupCleanup || !roundProgressHandler) return;
+    try {
+        roundProgressHandler(runId);
+    } catch {
+        // 推进失败由巡检按期限收尾，不能把已经写好的 endRun 回滚。
+    }
 }
 
 function enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -186,7 +207,11 @@ export function claimStep(runId: number, step: number, kind: TaskKind): Promise<
 
 // One round at a time. A second start while a round is running or still stopping
 // joins that round instead of opening another search and another dashboard.
-export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: number; started: boolean }> {
+export function beginRun(
+    kinds: TaskKind[],
+    config: RunConfig,
+    options: { forceCheckin?: boolean } = {}
+): Promise<{ id: number; started: boolean }> {
     return enqueue(async () => {
         if (startupCleanup) return { id: 0, started: false };
         const state = await read();
@@ -222,6 +247,10 @@ export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: nu
             read: kinds.includes('read'),
             checkin: kinds.includes('checkin'),
             offers: kinds.includes('offers'),
+            plannedKinds: [...kinds],
+            queuedStages: orderedTaskStages(kinds),
+            activeKinds: [],
+            forceCheckin: options.forceCheckin === true,
             startedAt: Date.now(),
         });
         await setStorageItems({
@@ -230,13 +259,16 @@ export function beginRun(kinds: TaskKind[], config: RunConfig): Promise<{ id: nu
             [PROGRESS_KEY]: { opened: 0, total: config.searches, isSearching: kinds.includes('search') },
             [RESULTS_KEY]: results,
         }, StorageValues.LOCAL);
-        // Reading opens no tab, so nothing else in its round would arm the
-        // sweep. Arming it here covers the window before the reading runner's
-        // first network call, where a worker death would otherwise leave the
-        // record with no deadline and no alarm to enforce one. A failure is not
-        // fatal here: the runner arms it again, and refuses the task if that
-        // also fails.
-        if (kinds.includes('read')) await ensureCleanupAlarm().catch(() => {});
+        // 阅读、更多活动与签到都可能在没有页面可判读的情况下等网络回调；后台被
+        // 回收时只有巡检能替它们收尾，所以任何包含它们的轮次一建立就把巡检挂上，
+        // 而不是等各个执行器走到自己那一步再挂（那一步可能永远到不了）。
+        if (kinds.includes('read') || kinds.includes('offers') || kinds.includes('checkin')) {
+            await ensureCleanupAlarm().catch(() => {});
+        }
+        void logEvent('round', 'round.start', {
+            runId: id,
+            d: { kinds: kinds.join('+'), searches: config.searches, closeTime: config.closeTime },
+        });
         return { id, started: true };
     });
 }
@@ -248,16 +280,72 @@ export function endRun(runId: number, kind: TaskKind): Promise<void> {
     return enqueue(async () => {
         const state = await read();
         if (!state || state.id !== runId) return;
+        // 幂等：同一任务重复收尾不能再写一次 round.task.end，更不能重复推进下一项。
+        if (!state[kind]) return;
         state[kind] = false;
+        if (state.activeKinds?.includes(kind) && !state.activeKinds.some((active) => state[active])) {
+            state.activeKinds = [];
+        }
         if (!state.search && !state.daily && !state.claim && !state.read && !state.checkin && !state.offers) {
             await write(null);
+            void logEvent('round', 'round.end', { runId, d: { lastKind: kind } });
             // 这一轮全部结束：刷新一次账号总分，供「今日积分」统计收尾。
             // 失败不影响任何结果（未授权、网络问题都会被吞掉）。
             void refreshDailyBalance();
         } else {
             await write(state);
+            void logEvent('round', 'round.task.end', { runId, d: { kind } });
+            notifyRoundProgress(runId);
         }
     });
+}
+
+// 原子地取出下一个阶段并把它标成当前阶段。同一时刻只有一个调用能取到；
+// 上一阶段没结束、轮次正在停止、队列为空时都返回 null。
+export function claimNextStage(runId: number): Promise<TaskKind[] | null> {
+    return enqueue(async () => {
+        const state = await read();
+        if (!state || state.id !== runId || state.phase !== 'running') return null;
+        if (!state.queuedStages) {
+            const planned = TASK_KINDS.filter((kind) => state[kind]);
+            state.plannedKinds ??= planned;
+            state.queuedStages = orderedTaskStages(planned);
+        }
+        if ((state.activeKinds?.length ?? 0) > 0 && state.activeKinds!.some((kind) => state[kind])) return null;
+
+        let stage: TaskKind[] | undefined;
+        const take = (): TaskKind[] | undefined => {
+            while (state.queuedStages!.length > 0) {
+                const next = state.queuedStages!.shift()!;
+                if (next.some((kind) => state[kind])) return next;
+            }
+            return undefined;
+        };
+        stage = take();
+        // 兼容旧记录或队列被异常截断的情况：剩余标记还在但没有阶段可取时，
+        // 按固定顺序重建一次，避免轮次永远停在“没有当前任务”的空档。
+        if (!stage) {
+            const remaining = TASK_KINDS.filter((kind) => state[kind]);
+            if (remaining.length > 0) {
+                state.queuedStages = orderedTaskStages(remaining);
+                stage = take();
+            }
+        }
+        if (!stage) {
+            await write(state);
+            return null;
+        }
+        state.activeKinds = [...stage];
+        await write(state);
+        return [...stage];
+    });
+}
+
+// 当前正在执行的阶段。供启动续跑判断该恢复哪一项。
+export async function currentStage(runId: number): Promise<TaskKind[] | null> {
+    const state = await currentRun();
+    if (!state || state.id !== runId) return null;
+    return state.activeKinds && state.activeKinds.length > 0 ? [...state.activeKinds] : null;
 }
 
 export function requestStop(): Promise<number | null> {
@@ -265,6 +353,9 @@ export function requestStop(): Promise<number | null> {
         const state = await read();
         if (!state || state.phase === 'stopping') return state?.id ?? null;
         state.phase = 'stopping';
+        // 停止后不再启动队列里的任何后续阶段。
+        state.queuedStages = [];
+        state.activeKinds = [];
         await write(state);
         const progress = await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL);
         if (progress) {
@@ -285,6 +376,10 @@ export function recordResult(runId: number, kind: TaskKind, result: TaskResult):
         if (results[kind]?.status && results[kind]?.status !== 'running') return false;
         results[kind] = stamped(runId, result);
         await setStorageItem(RESULTS_KEY, results, StorageValues.LOCAL);
+        void logEvent('task', 'task.result', {
+            runId,
+            d: { kind, status: result.status, reason: (result.reason ?? '').slice(0, 60) },
+        });
         return true;
     });
 }
@@ -404,6 +499,27 @@ export function noteOffersTab(runId: number, tabId: number): Promise<void> {
         const state = await read();
         if (!state || state.id !== runId) return;
         await write({ ...state, offersTabId: tabId });
+    });
+}
+
+// 「更多活动」的下一个到期时刻。它每一步都把期限往后推：等页面、点击、停留、
+// 核对各有一段，最后一段超时还没收尾就由巡检或看门狗判中断。
+export function noteOffersDeadline(runId: number, deadline: number): Promise<void> {
+    return enqueue(async () => {
+        const state = await read();
+        if (!state || state.id !== runId) return;
+        await write({ ...state, offersDeadline: deadline });
+    });
+}
+
+// 只把期限往后推，绝不缩短。内容脚本的进度消息用它：那时后台还在等结果，
+// 剩余等待比整轮期限短，直接覆盖会把期限提前、把自己判成中断。
+export function extendOffersDeadline(runId: number, deadline: number): Promise<void> {
+    return enqueue(async () => {
+        const state = await read();
+        if (!state || state.id !== runId) return;
+        if ((state.offersDeadline ?? 0) >= deadline) return;
+        await write({ ...state, offersDeadline: deadline });
     });
 }
 

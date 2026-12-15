@@ -2,14 +2,14 @@
 
 > 本表描述**现行**扩展（`wxt/`，Chrome MV3 / Firefox MV2 同源构建）与移动端的实际状态，随交付更新。`docs/ecc/` 下的各篇是 WXT 迁移前的历史设计记录，其表内说法以本篇为准。使用说明见仓库根目录 [README.md](../README.md)。
 >
-> 状态记录日期：2026-12-11 · 扩展版本 3.2.0。
+> 状态记录日期：2026-12-15 · 扩展版本 3.3.0。
 
 ## 验证基线
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
 | 类型检查 | ✅ 通过 | `npm --prefix wxt run compile`（tsc --noEmit）。 |
-| 扩展单元测试 | ✅ 通过 | `npm --prefix wxt run test`（Vitest，2026-12-11 为 34 个文件 403 项，覆盖后台任务、调度、识别、阅读任务、弹窗与工具函数；测试文件只放在 `entrypoints/` 子目录，避免被 wxt 当作入口）。 |
+| 扩展单元测试 | ✅ 通过 | `npm --prefix wxt run test`（Vitest，2026-12-15 为 40 个文件 471 项，覆盖后台任务、调度、识别、阅读任务、弹窗与工具函数；测试文件只放在 `entrypoints/` 子目录，避免被 wxt 当作入口）。 |
 | 发布脚本夹具测试 | ✅ 通过 | 仓库根 `bash .github/scripts/publish-release.test.sh` 与 `publish-cws.test.sh`，全程用桩，不访问真实发布端点；CI 的扩展作业也会执行。 |
 | CI（`ci.yml`） | ✅ 扩展作业阻塞 / ✅ 移动作业阻塞 | 扩展作业**仅在 pull request 触发**，执行夹具测试 + compile + test + 双端 build；master 推送由 `build.yml` 验证（夹具测试 + compile + test + 双端打包），`ci.yml` 绿不代表 master 检查通过。移动作业 2026-11-08 起已移除 `continue-on-error` 转为阻塞：`flutter analyze` 零问题、`flutter test` 13 项通过（以步骤级日志核实）。 |
 | 真实浏览器验收 | ⚠️ 部分未做 | 弹窗保存提示、停止/重试真机流程、后台与电脑休眠唤醒、125%/150% 缩放与键盘可达性尚未完成实机验收；真实 Rewards 账号的页面兼容性与积分到账未验证。明细见 README「已知问题与验证范围」。 |

@@ -5,6 +5,8 @@ import { resolveWindowId, withWindowId } from './tabWindow';
 import { currentRun, endRun, isRunStopping, noteDashboardStart, noteDashboardTab, recordResult, settleUnresolved } from './taskRun';
 import type { TaskKind, TaskResult, TaskStatus } from '@/entrypoints/utils/runState';
 import { DASHBOARD_MAX_LIFETIME_MS } from '@/entrypoints/utils/runState';
+import { closeRewardsPage, openRewardsPage, probeCards } from './rewardsPage';
+import { logEvent } from '@/entrypoints/utils/debugLog';
 
 // A daily-set search tab is closed a random few seconds after it finishes
 // loading (so the search registers before we close it).
@@ -216,10 +218,36 @@ async function closeOut(runId: number, kinds: TaskKind[], reported?: DashboardRe
         const result = given ?? (stopping
             ? { status: 'cancelled' as TaskStatus, reason: '已停止' }
             : { status: 'unconfirmed' as TaskStatus, reason: reported ? '页面未返回该项结果' : '页面未在时限内返回结果' });
-        await recordResult(runId, kind, result);
+        // 每日活动的结果原来是「点了几张卡片，页面没有完成标记」——点到卡片不等于
+        // 做完。这里再用 /earn 上「每日连续打卡活动」卡片的「活动: a/b」复核一次，
+        // 能读到就给出确定结论，读不到就保留原来的结果。
+        await recordResult(runId, kind, kind === 'daily' ? await verifiedDaily(runId, result) : result);
         await endRun(runId, kind);
     }
     await settleUnresolved(runId, kinds, { status: 'unconfirmed', reason: '页面未在时限内返回结果' });
+}
+
+// 只有“点过卡片但没有完成标记”这一类含糊结果才需要复核；已经有确定结论的不动。
+async function verifiedDaily(runId: number, result: TaskResult): Promise<TaskResult> {
+    if (result.status !== 'unconfirmed') return result;
+
+    const page = await openRewardsPage(runId, undefined, 'daily').catch(() => null);
+    if (!page) return result;
+    try {
+        const probe = await probeCards(runId, page).catch(() => null);
+        const card = probe?.dailySet;
+        if (!card) return result;
+        await logEvent('task', 'daily.page.verify', { runId, d: { done: card.done, total: card.total } });
+        if (card.done >= card.total) {
+            return { status: 'completed', reason: `页面显示日常活动 ${card.done}/${card.total} 已完成` };
+        }
+        return {
+            status: 'unconfirmed',
+            reason: `页面显示日常活动 ${card.done}/${card.total}，还差 ${card.total - card.done} 个`,
+        };
+    } finally {
+        await closeRewardsPage(page).catch(() => {});
+    }
 }
 
 // tabs.remove takes an id, and Chrome reuses an id once its tab is gone. The

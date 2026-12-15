@@ -2,18 +2,19 @@ import { storage } from '#imports';
 import { browser } from 'wxt/browser';
 import { getStorageItems, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
-import { DEFAULTS, clampSetting } from '@/entrypoints/utils/settings';
+import { DEFAULTS, clampHourSetting, clampSetting } from '@/entrypoints/utils/settings';
 import { localDateId } from '@/entrypoints/utils/localDate';
 import { setBadgeText } from '@/entrypoints/utils/browserAction';
 import { MIGRATION_KEY, STATE_MIGRATION_VERSION, TASK_KINDS, runStartedAt, type CommandReceipt, type RunConfig, type TaskKind, type TaskResult } from '@/entrypoints/utils/runState';
 import { openDailyRewards } from './dailyRewards';
 import { finishSearch, startSearches, stopSearches } from './searchRunner';
-import { finishRead, startReading, stopReading } from './readRunner';
+import { finishRead, scheduleReadingStart, startReading, stopReading } from './readRunner';
 import { finishCheckin, startCheckin } from './checkinRunner';
 import { finishOffers, openOffers } from './offersRunner';
+import { logEvent } from '@/entrypoints/utils/debugLog';
 import { resumeStaleRound } from './resumeRunner';
 import { clearTrackedTabsBefore } from './tabCleanup';
-import { abandonRun, beginRun, beginStartupCleanup, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, recordResult, requestStop, revokeAttempt, revokeSearchGrants, settleUnresolved } from './taskRun';
+import { abandonRun, beginRun, beginStartupCleanup, claimNextStage, clearSearchGrantsBefore, currentRun, endRun, endStartupCleanup, noteAttempt, readAttempts, readConfig, recordResult, requestStop, revokeAttempt, revokeSearchGrants, setRoundProgressHandler, settleUnresolved } from './taskRun';
 import { migrateRunState } from './stateMigration';
 import { NO_WINDOW_REASON, isWindowUnavailableError, probeNormalWindow } from './tabWindow';
 
@@ -25,7 +26,10 @@ const WORKER_STARTED_AT = Date.now();
 // session that never restarts across a day boundary used to miss the
 // once-per-day gate below entirely. This alarm re-runs that gate periodically
 // so the day rollover is caught without needing a restart.
-const DAILY_CHECK_PERIOD_MINUTES = 360;
+// 早晨补跑附加的随机抖动上限（分钟），避免每天同一秒打点。
+const MORNING_JITTER_MAX_MINUTES = 30;
+// 天亮补跑用独立报警名：同名 create 会替换周期报警，把 6 小时节奏弄乱。
+const MORNING_CHECK_ALARM = 'dailyCheckMorning';
 
 interface RoundPlan {
     config: RunConfig;
@@ -85,10 +89,9 @@ export interface RunOptions {
 }
 
 // Runs the tasks the user has selected, and answers with a receipt: accepted
-// once the round has started, or the reason it was refused. The dashboard visit
-// (daily cards and claim share one tab) and the searches start together and
-// neither waits on the other: a dashboard that fails must not block the
-// searches.
+// once the round has started, or the reason it was refused. Tasks run one stage
+// at a time in the order held by the durable queue; the dashboard stage groups
+// daily cards and claim into one tab visit.
 export async function runRewards(options: RunOptions = {}): Promise<CommandReceipt> {
     let plan: RoundPlan;
     try {
@@ -114,7 +117,11 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
     // A second click, or the daily alarm overlapping the button, opens no other
     // search and no other dashboard: that round is still in flight, and the
     // request is refused with that reason.
-    const run = await beginRun(pending, plan.config);
+    const run = await beginRun(pending, plan.config, {
+        // 单项签到重试是用户明确要求再签一次，忽略「今天已签」。这个意图要能让
+        // 后续阶段推进时仍看到，所以记进轮次状态，而不是只留在本次调用栈里。
+        forceCheckin: options.manual === true && options.only?.length === 1 && options.only[0] === 'checkin',
+    });
     if (!run.started) return { accepted: false, reason: '已有任务运行中' };
 
     // 浏览器刚启动时，worker 可能先于第一个窗口就绪被唤醒。探测到普通窗口就把
@@ -148,55 +155,87 @@ export async function runRewards(options: RunOptions = {}): Promise<CommandRecei
         return { accepted: false, reason: '任务启动失败，请重试' };
     }
 
-    const wantsDashboard = pending.includes('daily') || pending.includes('claim');
-    if (wantsDashboard) {
-        void openDailyRewards(run.id, {
-            doDailySet: pending.includes('daily'),
-            doClaim: pending.includes('claim'),
-        }, windowId).catch((error: unknown) => failDashboard(run.id, pending, error));
+    // 第一阶段在这里启动；之后每个任务收尾时由 endRun 触发 advanceRound，
+    // 同一时刻只会有一个阶段在跑。
+    await advanceRound(run.id, windowId);
+    return { accepted: true };
+}
+
+async function launchStage(
+    runId: number,
+    stage: TaskKind[],
+    config: RunConfig,
+    windowId?: number
+): Promise<void> {
+    await logEvent('round', 'round.stage.start', { runId, d: { kinds: stage.join('+') } });
+    if (stage.includes('checkin')) {
+        const run = await currentRun();
+        void startCheckin(runId, { force: run?.id === runId && run.forceCheckin === true }).catch((error: unknown) =>
+            finishCheckin(runId, { status: 'failed', reason: reasonOf(error) })
+        );
+        return;
     }
-    if (pending.includes('search')) {
-        // The caller is fire-and-forget (an alarm, a startup or a message
-        // handler), so an unhandled rejection here would leave the search result
-        // `running` and the run record blocking every later start. The dashboard
-        // half is already independent, so only this task is settled — through
-        // the same end step as every other search ending, so the flag, the
-        // badge and any alarm this round armed are cleared too.
-        try {
-            await startSearches(run.id, plan.config, windowId);
-        } catch (error) {
-            await finishSearch(run.id, { status: 'failed', reason: reasonOf(error) });
-        }
+    if (stage.includes('offers')) {
+        void openOffers(runId, config.offerLinger ?? DEFAULTS.offerLinger, windowId).catch((error: unknown) =>
+            finishOffers(runId, { status: 'failed', reason: reasonOf(error) })
+        );
+        return;
     }
-    if (pending.includes('read')) {
-        // 搜索也选中时，阅读不跟着一起起跑：它由 finishSearch 在搜索收尾后
-        // 按时钟安排（等待时间来自本轮冻结配置）。没有搜索任务时没有可等的
-        // 结束点，直接开始阅读。
-        if (!pending.includes('search')) {
-            // 不 await：阅读要访问网络并跨多步执行，本轮启动的收据不该等它。
-            // 异常通过它自己的收尾写入结果，否则轮次记录会一直占着锁。
-            void startReading(run.id).catch((error: unknown) =>
-                finishRead(run.id, { status: 'failed', reason: reasonOf(error) })
+    if (stage.includes('daily') || stage.includes('claim')) {
+        void openDailyRewards(runId, {
+            doDailySet: stage.includes('daily'),
+            doClaim: stage.includes('claim'),
+        }, windowId).catch((error: unknown) => failDashboard(runId, stage, error));
+        return;
+    }
+    if (stage.includes('search')) {
+        void startSearches(runId, config, windowId).catch((error: unknown) =>
+            finishSearch(runId, { status: 'failed', reason: reasonOf(error) })
+        );
+        return;
+    }
+    if (stage.includes('read')) {
+        const run = await currentRun();
+        const hadSearch = run?.plannedKinds?.includes('search') === true;
+        if (hadSearch) {
+            const delaySeconds = clampSetting('readDelay', config.readDelay ?? DEFAULTS.readDelay);
+            void scheduleReadingStart(runId, delaySeconds * 1000).catch((error: unknown) =>
+                finishRead(runId, { status: 'failed', reason: reasonOf(error) })
+            );
+        } else {
+            void startReading(runId).catch((error: unknown) =>
+                finishRead(runId, { status: 'failed', reason: reasonOf(error) })
             );
         }
     }
-    if (pending.includes('checkin')) {
-        // 签到是一次接口请求，不占标签页、不等搜索，轮次一开始就能发。
-        // 单项重试（only=['checkin']）是用户明确要求再签一次，忽略「今天已签」。
-        const forceCheckin = options.manual === true && options.only?.length === 1 && options.only[0] === 'checkin';
-        void startCheckin(run.id, { force: forceCheckin }).catch((error: unknown) =>
-            finishCheckin(run.id, { status: 'failed', reason: reasonOf(error) })
-        );
-    }
-    if (pending.includes('offers')) {
-        // 更多活动自己开一个 Rewards 页、逐张点卡片；停留计时与关页都由它负责。
-        // 单项重试（only=['offers']）同样走这里，会重新打开页面并只点未完成的卡片。
-        void openOffers(run.id, plan.config.offerLinger ?? DEFAULTS.offerLinger, windowId).catch((error: unknown) =>
-            finishOffers(run.id, { status: 'failed', reason: reasonOf(error) })
-        );
-    }
-    return { accepted: true };
 }
+
+// 从持久化队列取下一阶段并启动。可由任务收尾、一轮开始或重启续跑调用；
+// claimNextStage 保证同一阶段只被一个调用取走。
+export async function advanceRound(runId: number, windowId?: number): Promise<void> {
+    const stage = await claimNextStage(runId);
+    if (!stage) return;
+    const config = await readConfig();
+    if (!config) {
+        for (const kind of stage) {
+            await recordResult(runId, kind, { status: 'failed', reason: '本轮的配置丢失' });
+            await endRun(runId, kind);
+        }
+        return;
+    }
+    let targetWindow = windowId;
+    if (targetWindow == null) {
+        const probe = await probeNormalWindow();
+        targetWindow = probe.known ? probe.windowId : undefined;
+    }
+    await launchStage(runId, stage, config, targetWindow);
+}
+
+// endRun 负责在每项收尾后调用它。注册放在模块加载时，避免 taskRun 反向导入
+// 这个模块造成循环依赖。
+setRoundProgressHandler((runId) => {
+    void advanceRound(runId).catch(() => {});
+});
 
 async function failDashboard(runId: number, pending: TaskKind[], error: unknown): Promise<void> {
     // 浏览器还没有窗口不是任务的失败：撤掉本轮写下的"今日已尝试"，让当天后续的
@@ -263,8 +302,15 @@ export async function stopRewards(): Promise<CommandReceipt> {
 // that already has an attempt recorded for the local day is skipped inside
 // runRewards. A manual press does not come through here.
 export async function checkLastOpened(): Promise<void> {
-    const s = await getStorageItems(['autoRunEnabled', 'autoRunDelay'], StorageValues.SYNC);
+    const s = await getStorageItems(['autoRunEnabled', 'autoRunDelay', 'autoStartHour'], StorageValues.SYNC);
     if (!(s.autoRunEnabled ?? DEFAULTS.autoRunEnabled)) return;
+    // 开始时刻之前不自动执行（默认 0–7 点）。闸门放在这个入口里而不是只拦报警：
+    // 浏览器启动、设置变更都从同一个入口进来，只拦报警会漏掉「凌晨开机」。
+    const startHour = clampHourSetting('autoStartHour', s.autoStartHour);
+    if (inQuietWindow(Date.now(), startHour)) {
+        await armMorningCheck();
+        return;
+    }
     // 自动触发与第一次开标签之间留出的缓冲。冷启动时窗口、标签页和 content
     // script 都可能还没准备好，立即开标签会以"没有可用窗口"结束这一轮。0 表示
     // 不等待。等待期间 worker 被回收时这一轮什么都没做，下一次自动检查会重来。
@@ -277,12 +323,58 @@ export function isDailyCheckAlarm(name: string): boolean {
     return name === DAILY_CHECK_ALARM;
 }
 
+export function isMorningCheckAlarm(name: string): boolean {
+    return name === MORNING_CHECK_ALARM;
+}
+
+// 开始在 startHour 之前就不自动执行：这段时间用户多半在睡，跑一轮没有意义，也
+// 容易在半路被浏览器回收。startHour 为 0 时窗口为空，等于不限时段。
+export function inQuietWindow(now: number, startHour: number): boolean {
+    const hour = new Date(now).getHours();
+    return hour >= 0 && hour < startHour;
+}
+
+// 当天 startHour 之后（含随机抖动）的时刻；已经过了就退到一分钟后，避免排到过去。
+function morningAt(now: number, startHour: number): number {
+    const target = new Date(now);
+    target.setHours(startHour, 0, 0, 0);
+    const jitterMs = Math.floor(Math.random() * MORNING_JITTER_MAX_MINUTES * 60000);
+    const when = target.getTime() + jitterMs;
+    return when > now ? when : now + 60000;
+}
+
+// 报警建不起来也不能让主流程失败：周期报警本身仍按既有节奏触发。
+async function alarmQuietly(call: () => unknown): Promise<void> {
+    try {
+        await call();
+    } catch {
+        // 忽略
+    }
+}
+
+// 安排「天亮后补跑」。只在自动执行开着时排；关掉开关时由下面的 disarm 清掉。
+async function armMorningCheck(): Promise<void> {
+    const s = await getStorageItems(['autoRunEnabled', 'autoStartHour'], StorageValues.SYNC);
+    if (!(s.autoRunEnabled ?? DEFAULTS.autoRunEnabled)) {
+        await alarmQuietly(() => browser.alarms.clear(MORNING_CHECK_ALARM));
+        return;
+    }
+    // 已经存在就保留原计划：重复 create 会把它推到更晚。
+    if (await browser.alarms.get(MORNING_CHECK_ALARM)) return;
+    const startHour = clampHourSetting('autoStartHour', s.autoStartHour);
+    const when = morningAt(Date.now(), startHour);
+    await alarmQuietly(() => browser.alarms.create(MORNING_CHECK_ALARM, { when }));
+    await logEvent('alarm', 'alarm.morning.armed', {
+        d: { at: new Date(when).toLocaleTimeString('zh-CN', { hour12: false }), startHour },
+    });
+}
+
 // Armed only while auto-run is on AND at least one task is selected, so a
 // fully disabled extension is not woken every few hours for nothing — the same
 // discipline tabCleanup uses for its sweep alarm. The task toggles alone no
 // longer arm it: they describe a manual round, not an automatic one.
 export async function scheduleDailyCheckAlarm(): Promise<void> {
-    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin', 'autoOffers'], StorageValues.SYNC);
+    const s = await getStorageItems(['autoRunEnabled', 'active', 'autoDaily', 'claimPoints', 'autoRead', 'autoCheckin', 'autoOffers', 'autoStartHour', 'autoIntervalHours'], StorageValues.SYNC);
     const autoRun = s.autoRunEnabled ?? DEFAULTS.autoRunEnabled;
     const hasTask =
         (s.active ?? DEFAULTS.active) ||
@@ -293,21 +385,61 @@ export async function scheduleDailyCheckAlarm(): Promise<void> {
         (s.autoOffers ?? DEFAULTS.autoOffers);
     if (!autoRun || !hasTask) {
         await browser.alarms.clear(DAILY_CHECK_ALARM);
+        // 自动执行关掉（或一个任务都没选）时，天亮补跑也不能留着。
+        await alarmQuietly(() => browser.alarms.clear(MORNING_CHECK_ALARM));
         await noteDailyCheckScheduled();
         return;
     }
-    // Creating an alarm replaces it, which restarts the six-hour period. A worker
-    // that woke an hour into that period must leave the schedule it already has.
+    const startHour = clampHourSetting('autoStartHour', s.autoStartHour);
+    const periodInMinutes = clampHourSetting('autoIntervalHours', s.autoIntervalHours) * 60;
+    // 落在静默窗口里：排一条天亮后的补跑，周期报警本身维持原样。
+    if (inQuietWindow(Date.now(), startHour)) await armMorningCheck();
+    // Creating an alarm replaces it, which restarts the period. A worker that woke
+    // an hour into that period must leave the schedule it already has.
     if (await browser.alarms.get(DAILY_CHECK_ALARM)) {
         await noteDailyCheckScheduled();
         return;
     }
-    await browser.alarms.create(DAILY_CHECK_ALARM, { periodInMinutes: DAILY_CHECK_PERIOD_MINUTES });
+    await browser.alarms.create(DAILY_CHECK_ALARM, { periodInMinutes });
     await noteDailyCheckScheduled();
 }
 
 export async function handleDailyCheckAlarm(alarm: { name: string }): Promise<void> {
     if (alarm.name !== DAILY_CHECK_ALARM) return;
+    const s = await getStorageItems(['autoStartHour'], StorageValues.SYNC);
+    const startHour = clampHourSetting('autoStartHour', s.autoStartHour);
+    // 命中静默窗口：不执行，改排开始时刻之后的一次。
+    if (inQuietWindow(Date.now(), startHour)) {
+        await logEvent('alarm', 'alarm.daily.skipped-quiet', { d: { hour: new Date().getHours(), startHour } });
+        await armMorningCheck();
+        return;
+    }
+    await logEvent('alarm', 'alarm.daily.run', { d: { hour: new Date().getHours() } });
+    await checkLastOpened();
+}
+
+// 天亮后的补跑。触发时再查一次开关与窗口：等待期间开关可能被关掉，系统时间
+// 也可能被改过，不能沿用排下这条报警时的判断。
+export async function handleMorningCheckAlarm(alarm: { name: string }): Promise<void> {
+    if (alarm.name !== MORNING_CHECK_ALARM) return;
+    await alarmQuietly(() => browser.alarms.clear(MORNING_CHECK_ALARM));
+    const s = await getStorageItems(['autoRunEnabled', 'autoStartHour', 'autoIntervalHours'], StorageValues.SYNC);
+    if (!(s.autoRunEnabled ?? DEFAULTS.autoRunEnabled)) {
+        await logEvent('alarm', 'alarm.morning.disarmed', {});
+        return;
+    }
+    const startHour = clampHourSetting('autoStartHour', s.autoStartHour);
+    if (inQuietWindow(Date.now(), startHour)) {
+        await armMorningCheck();
+        return;
+    }
+    const periodInMinutes = clampHourSetting('autoIntervalHours', s.autoIntervalHours) * 60;
+    await logEvent('alarm', 'alarm.morning.run', { d: { hour: new Date().getHours(), startHour, periodInMinutes } });
+    // 先把周期对齐到「从现在开始」：今天第一轮在开始时刻，之后按间隔往后推，落进
+    // 静默窗口的那次由 handleDailyCheckAlarm 跳过。对齐放在执行之前——本轮要跑
+    // 多久、会不会半路被回收，都不该影响下一次检查的时刻。
+    await alarmQuietly(() => browser.alarms.create(DAILY_CHECK_ALARM, { periodInMinutes }));
+    await noteDailyCheckScheduled();
     await checkLastOpened();
 }
 
@@ -322,6 +454,9 @@ export function watchDailyFeatureToggles(): void {
     storage.watch<boolean>('sync:autoDaily', reschedule);
     storage.watch<boolean>('sync:claimPoints', reschedule);
     storage.watch<boolean>('sync:autoRead', reschedule);
+    // 开始时刻与间隔改了要立即重排：否则新的间隔要等旧报警触发一次才生效。
+    storage.watch<number>('sync:autoStartHour', reschedule);
+    storage.watch<number>('sync:autoIntervalHours', reschedule);
 }
 
 const SCHEDULE_STAMP_KEY = 'dailyCheckScheduledAt';
@@ -383,6 +518,9 @@ export async function handleStartup(): Promise<void> {
         } finally {
             endStartupCleanup();
         }
+        // 续跑期间 endRun 不会自动推进（启动清理窗口内禁止启动新任务）。
+        // 这里补一次：若正在续跑的任务已经同步收尾，就启动队列里的下一阶段。
+        if (resumed && existing) await advanceRound(existing.id).catch(() => {});
     }
     // Tab ids do not survive a restart. Drop only the registrations that
     // predate this session, so a round the daily alarm already started keeps

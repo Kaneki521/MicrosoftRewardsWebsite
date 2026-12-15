@@ -16,6 +16,8 @@ import { localDateId } from '@/entrypoints/utils/localDate';
 import { CHECKIN_MAX_ATTEMPTS, hasReadCredentials } from '@/entrypoints/utils/readTask';
 import type { TaskResult } from '@/entrypoints/utils/runState';
 import { getReadAuth, getStreakLastCheckin, submitCheckin, type ReadSubmitResult } from './readApi';
+import { closeRewardsPage, openRewardsPage, probeCards, type CardProbe, type RewardsPageSession } from './rewardsPage';
+import { logEvent } from '@/entrypoints/utils/debugLog';
 import { currentRun, endRun, recordResult, revokeAttempt } from './taskRun';
 
 export const CHECKIN_STATE_KEY = 'checkinState';
@@ -116,30 +118,59 @@ export async function startCheckin(runId: number, options: StartCheckinOptions =
             }
         }
 
-        const consumed = sameDay ? state.attempts : 0;
-        if (!options.force && consumed >= CHECKIN_MAX_ATTEMPTS) {
-            await finishCheckin(runId, { status: 'unconfirmed', reason: `今天已尝试签到 ${consumed} 次，明天再试` });
-            return;
-        }
+        // 页面证据：/earn 上的「必应应用连续打卡」卡片写着点击数（签到: a/b）。
+        // 它不依赖令牌与 appid 版本，今天已签时连请求都不用发。读不到就返回
+        // null，走下面原来的接口流程。
+        const page = options.force ? null : await openRewardsPage(runId);
+        let pageBefore: CardProbe | null = null;
+        try {
+            pageBefore = page ? await probeCards(runId, page) : null;
+            const card = pageBefore?.checkin ?? null;
+            if (card) {
+                await logEvent('task', 'checkin.page.before', {
+                    runId,
+                    d: { signedToday: card.signedToday, streakDays: card.streakDays ?? -1, progress: card.progress, target: card.target },
+                });
+                if (card.signedToday) {
+                    await writeState({ date: today, attempts: sameDay ? state.attempts : 0, points: sameDay ? state.points : 0, done: true });
+                    await finishCheckin(runId, {
+                        status: 'not-needed',
+                        reason: `页面显示今天已签到（签到 ${card.progress}/${card.target}${card.streakDays != null ? `，连续 ${card.streakDays} 天` : ''}），未发请求`,
+                    });
+                    return;
+                }
+                // 页面说没签、服务端说今天已签的情况在下面提交前就被 streak 判据
+                // 拦住了（那条判据更早、且不依赖页面），所以这里不需要再判一次。
+            }
 
-        let lastError: unknown = null;
-        for (let attempt = options.force ? 0 : consumed; attempt < CHECKIN_MAX_ATTEMPTS; attempt += 1) {
-            // 停止按钮可能落在两次尝试之间：没有新的提交就不要再发。
-            if (attempt > 0 && !(await readRunLive(runId))) return;
-            try {
-                const outcome = await submitCheckin();
-                await settleOutcome(runId, today, attempt + 1, outcome);
+            const consumed = sameDay ? state.attempts : 0;
+            if (!options.force && consumed >= CHECKIN_MAX_ATTEMPTS) {
+                await finishCheckin(runId, { status: 'unconfirmed', reason: `今天已尝试签到 ${consumed} 次，明天再试` });
                 return;
-            } catch (error) {
-                lastError = error;
-                await writeState({ date: today, attempts: attempt + 1, points: 0, done: false });
-                if (attempt + 1 < CHECKIN_MAX_ATTEMPTS) {
-                    await new Promise<void>((resolve) => setTimeout(resolve, CHECKIN_RETRY_DELAY_MS));
+            }
+
+            let lastError: unknown = null;
+            for (let attempt = options.force ? 0 : consumed; attempt < CHECKIN_MAX_ATTEMPTS; attempt += 1) {
+                // 停止按钮可能落在两次尝试之间：没有新的提交就不要再发。
+                if (attempt > 0 && !(await readRunLive(runId))) return;
+                try {
+                    const outcome = await submitCheckin();
+                    await settleOutcome(runId, today, attempt + 1, outcome, page, pageBefore);
+                    return;
+                } catch (error) {
+                    lastError = error;
+                    await writeState({ date: today, attempts: attempt + 1, points: 0, done: false });
+                    if (attempt + 1 < CHECKIN_MAX_ATTEMPTS) {
+                        await new Promise<void>((resolve) => setTimeout(resolve, CHECKIN_RETRY_DELAY_MS));
+                    }
                 }
             }
-        }
 
-        await finishCheckin(runId, { status: 'failed', reason: reasonOf(lastError) });
+            await finishCheckin(runId, { status: 'failed', reason: reasonOf(lastError) });
+        } finally {
+            // 只关本轮自己开的页面；复用的那一页留给它的主人。
+            await closeRewardsPage(page).catch(() => {});
+        }
     } catch (error) {
         await finishCheckin(runId, { status: 'failed', reason: reasonOf(error) });
     }
@@ -147,16 +178,53 @@ export async function startCheckin(runId: number, options: StartCheckinOptions =
 
 // 一次有响应的签到提交怎么落账。
 // - p > 0：真到账，记分数；
-// - p = 0：不能直接当成「今天已签」——旧版本号提交也会这样。必须看 streak：
-//   今天 → 今天确实已签；不是今天 → 服务端没记这次签到，按待确认收尾并回滚当天
-//   尝试，让后续自动检查还能重试。
-async function settleOutcome(runId: number, today: string, attempts: number, outcome: ReadSubmitResult): Promise<void> {
+// - p = 0：不能直接当成「今天已签」——旧版本号提交也会这样。判定顺序：
+//   1) 刷新 /earn 重读卡片：签到 1/1 或连续天数比提交前多 → 服务端确实记下了；
+//   2) 卡片仍显示未签、天数也没变 → 这次被拒绝，按待确认收尾并回滚当天尝试；
+//   3) 读不到卡片 → 退回 /dapi/me 的 streak（原来的判据）。
+async function settleOutcome(
+    runId: number,
+    today: string,
+    attempts: number,
+    outcome: ReadSubmitResult,
+    page: RewardsPageSession | null,
+    pageBefore: CardProbe | null
+): Promise<void> {
     const points = outcome.awarded ?? 0;
     if (points > 0) {
         await writeState({ date: today, attempts, points, done: true });
         await finishCheckin(runId, {
             status: 'completed',
             reason: `已签到：+${points} 分${outcome.balance != null ? `（账号总分 ${outcome.balance}）` : ''}`,
+        });
+        return;
+    }
+
+    // 收到 200 但没加分：先看页面，页面最接近“服务端已经承认”的事实。
+    const pageAfter = page ? await probeCards(runId, page, { reload: true }).catch(() => null) : null;
+    const after = pageAfter?.checkin ?? null;
+    if (after) {
+        const grew = pageBefore?.checkin?.streakDays != null && after.streakDays != null
+            ? after.streakDays > pageBefore.checkin.streakDays
+            : false;
+        await logEvent('task', 'checkin.page.after', {
+            runId,
+            d: { signedToday: after.signedToday, streakDays: after.streakDays ?? -1, grew },
+        });
+        if (after.signedToday || grew) {
+            await writeState({ date: today, attempts, points: 0, done: true });
+            await finishCheckin(runId, {
+                status: 'completed',
+                reason: `已签到：本次未加分，页面确认已记录（签到 ${after.progress}/${after.target}${after.streakDays != null ? `，连续 ${after.streakDays} 天` : ''}）`,
+            });
+            return;
+        }
+        // 页面明确还是没签：这次提交没有生效。
+        await writeState({ date: today, attempts, points: 0, done: false });
+        await revokeAttempt(runId, 'checkin', today).catch(() => {});
+        await finishCheckin(runId, {
+            status: 'unconfirmed',
+            reason: `签到请求没有加分；刷新后页面仍显示签到 ${after.progress}/${after.target}，可能被拒绝`,
         });
         return;
     }

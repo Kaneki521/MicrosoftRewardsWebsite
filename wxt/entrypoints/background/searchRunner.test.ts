@@ -217,14 +217,15 @@ describe('searchRunner', () => {
 
   describe('finishSearch', () => {
     // 阅读任务不再和搜索并行起跑：搜索收尾后才按冻结的等待时间安排。
-    it('搜索收尾后按本轮冻结的等待时间安排阅读起跑', async () => {
+    it('搜索收尾后只结束搜索阶段，阅读由队列推进再接续', async () => {
       const run = await beginRun(['search', 'read'], { searches: 5, timeout: 60, closeTime: 5, readDelay: 20 });
 
       await finishSearch(run.id, { status: 'completed' });
 
-      expect(await fakeBrowser.alarms.get(`readStart:${run.id}`)).toBeDefined();
+      // 搜索已收尾、阅读还没启动；阅读的起跑不再由 finishSearch 直接安排。
       const state = await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL);
       expect(state).toMatchObject({ search: false, read: true });
+      expect(await fakeBrowser.alarms.get(`readStart:${run.id}`)).toBeUndefined();
       await stopReading();
     });
 

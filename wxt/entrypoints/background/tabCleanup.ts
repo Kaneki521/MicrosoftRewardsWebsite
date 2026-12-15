@@ -7,7 +7,7 @@ import { endRun, recordResult } from './taskRun';
 import { finishSearch } from './searchRunner';
 import { finishRead } from './readRunner';
 import { finishCheckin } from './checkinRunner';
-import { finishOffers } from './offersRunner';
+import { OFFERS_ROUND_FALLBACK_MS, finishOffers } from './offersRunner';
 import { CLEANUP_ALARM, ensureCleanupAlarm, isCleanupAlarm } from './cleanupAlarm';
 
 // Re-exported for the worker's alarm router and the tests that already import
@@ -120,7 +120,10 @@ async function settleDashboardIfGone(): Promise<void> {
     const abandonedCheckin = Boolean(run.checkin) && !run.search && !stopping && readDeadline <= Date.now();
     // 更多活动自己的页面就是它的进度：页还在而 worker 已经不管它，只能靠这里收尾。
     const stoppingOffers = stopping && run.offers;
-    const abandonedOffers = Boolean(run.offers) && !run.search && !stopping && readDeadline <= Date.now();
+    // 用「更多活动」自己的期限，不借用阅读的 readDeadline：一个只跑更多活动的
+    // 轮次里没人写过 readDeadline，借用只能得到一个与它无关的推算时刻。
+    const offersDeadline = run.offersDeadline ?? roundStart(run) + OFFERS_ROUND_FALLBACK_MS;
+    const abandonedOffers = Boolean(run.offers) && !run.search && !stopping && offersDeadline <= Date.now();
     if (dashboardKinds.length === 0 && !stoppingSearch && !abandonedSearch && !stoppingRead && !abandonedRead
         && !stoppingCheckin && !abandonedCheckin && !stoppingOffers && !abandonedOffers) return;
 
@@ -161,9 +164,9 @@ async function settleDashboardIfGone(): Promise<void> {
     }
     // 更多活动通过它自己的收尾结束：关闭本轮打开的 Rewards 页，再写结果。
     if (stoppingOffers) {
-        await finishOffers(run.id, cancelled);
+        await finishOffers(run.id, cancelled, { revokeAttempt: true });
     } else if (abandonedOffers) {
-        await finishOffers(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮更多活动' });
+        await finishOffers(run.id, { status: 'unconfirmed', reason: '后台中断，未能确认本轮更多活动' }, { revokeAttempt: true });
     }
 }
 

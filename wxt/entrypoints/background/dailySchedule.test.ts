@@ -12,12 +12,21 @@ import {
   stopRewards,
 } from './dailySchedule';
 import { openDailyRewards } from './dailyRewards';
+import { finishSearch } from './searchRunner';
 import { beginRun, requestStop } from './taskRun';
 import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { localDateId } from '@/entrypoints/utils/localDate';
 import { READ_PROGRESS_KEY, readAlarmName, type ReadRunProgress } from '@/entrypoints/utils/readTask';
 import { ATTEMPTS_KEY, MIGRATION_KEY, PROGRESS_KEY, RESULTS_KEY, RUN_KEY, type RunProgress, type TaskAttempts, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
+
+// 页面复核在测试里读不到卡片：默认走“页面不可用”的降级路径，行为与原逻辑一致。
+// 需要页面判据的用例会单独改这里的返回值。
+vi.mock('./rewardsPage', () => ({
+    openRewardsPage: vi.fn(async () => null),
+    closeRewardsPage: vi.fn(async () => {}),
+    probeCards: vi.fn(async () => null),
+}));
 
 const DASHBOARD_URL = 'https://rewards.bing.com/dashboard';
 
@@ -75,14 +84,20 @@ describe('runRewards', () => {
   // the user, removed by our own safety timer, or lost to a torn-down MV3 service
   // worker left that promise pending forever, so startSearches was never reached
   // and not a single search ran all day.
-  it('starts the searches even when the dashboard never reports "complete"', async () => {
+  it('starts the searches after the dashboard times out instead of running them together', async () => {
     const urls = trackCreatedTabs();
     await seed({});
 
     await runRewards();
     await flushPendingWork();
 
+    // 顺序执行：每日活动还没收尾时，搜索尚未启动。
     expect(urls).toContain(DASHBOARD_URL);
+    expect(urls.some((url) => url.startsWith('https://www.bing.com/search?q='))).toBe(false);
+
+    // 看板超时收尾后，队列推进到搜索。
+    await vi.advanceTimersByTimeAsync(90_000);
+    await flushPendingWork();
     expect(urls.some((url) => url.startsWith('https://www.bing.com/search?q='))).toBe(true);
     expect((await getStorageItem<RunProgress>(PROGRESS_KEY, StorageValues.LOCAL))?.isSearching).toBe(true);
   });
@@ -221,13 +236,47 @@ describe('runRewards', () => {
 
     await runRewards({ manual: true });
     await flushPendingWork();
-
     expect(urls).toContain(DASHBOARD_URL);
+
+    // 看板结束后搜索才会启动。
+    await vi.advanceTimersByTimeAsync(90_000);
+    await flushPendingWork();
     expect(urls.some((url) => url.startsWith('https://www.bing.com/search?q='))).toBe(true);
   });
 
-  it('keeps a finished search when the dashboard fails on its own', async () => {
-    vi.spyOn(fakeBrowser.tabs, 'create').mockImplementation(async (info: any) => {
+  it('一轮选多个任务时只启动顺序里的第一项，不会同时开页', async () => {
+    const urls = trackCreatedTabs();
+    await seed({ autoDaily: true, autoOffers: true, autoRead: true, active: true, autoCheckin: false });
+
+    await runRewards({ manual: true });
+    await flushPendingWork();
+
+    // 顺序固定为 offers 在 daily/search/read 之前；此时只应有它自己的 /earn 页。
+    expect(urls).toEqual(['https://rewards.bing.com/earn']);
+    const run = await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL);
+    expect(run?.activeKinds).toEqual(['offers']);
+    await stopRewards();
+  });
+
+  it('搜索收尾后才推进到阅读阶段，并按冻结的等待秒数排期', async () => {
+    await seed({ autoDaily: false, autoRead: true, autoOffers: false, autoCheckin: false, readDelay: 20 });
+    await runRewards();
+    await flushPendingWork();
+
+    const run = await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL);
+    expect(run).toMatchObject({ search: true, read: true });
+    expect(run?.activeKinds).toEqual(['search']);
+
+    await finishSearch(run!.id, { status: 'completed' });
+    await flushPendingWork();
+
+    expect(await fakeBrowser.alarms.get(`readStart:${run!.id}`)).toBeDefined();
+    const after = await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL);
+    expect(after?.activeKinds).toEqual(['read']);
+    await stopRewards();
+  });
+
+  it('keeps a finished search when the dashboard fails on its own', async () => {    vi.spyOn(fakeBrowser.tabs, 'create').mockImplementation(async (info: any) => {
       if (String(info.url) === DASHBOARD_URL) throw new Error('dashboard unavailable');
       return { id: 1 } as any;
     });

@@ -4,7 +4,7 @@ import { browser } from 'wxt/browser';
 import { useStorage, type LoadState, type SaveState } from '@/entrypoints/hooks/useStorage';
 import { useSearchProgress } from '@/entrypoints/hooks/useSearchProgress';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
-import { DEFAULTS, SETTING_LIMITS, clampSetting } from '@/entrypoints/utils/settings';
+import { DEFAULTS, HOUR_SETTING_LIMITS, SETTING_LIMITS, clampHourSetting, clampSetting } from '@/entrypoints/utils/settings';
 import { clearBadge } from '@/entrypoints/utils/browserAction';
 import { RECOMMENDED_MIN_TIMEOUT_SECONDS } from '@/entrypoints/utils/search';
 import { ATTEMPTS_KEY, CONFIG_KEY, type RunConfig, type TaskAttempts, type TaskKind, type TaskResults } from '@/entrypoints/utils/runState';
@@ -53,6 +53,8 @@ function App() {
     const readDelayStore = useStorage<number>('readDelay', DEFAULTS.readDelay, StorageValues.SYNC);
     const autoRunStore = useStorage<boolean>('autoRunEnabled', DEFAULTS.autoRunEnabled, StorageValues.SYNC);
     const autoRunDelayStore = useStorage<number>('autoRunDelay', DEFAULTS.autoRunDelay, StorageValues.SYNC);
+    const autoStartHourStore = useStorage<number>('autoStartHour', DEFAULTS.autoStartHour, StorageValues.SYNC);
+    const autoIntervalHoursStore = useStorage<number>('autoIntervalHours', DEFAULTS.autoIntervalHours, StorageValues.SYNC);
     const active = activeStore.value;
     const setActive = activeStore.setValue;
     const autoDaily = autoDailyStore.value;
@@ -81,6 +83,10 @@ function App() {
     const setAutoRunEnabled = autoRunStore.setValue;
     const autoRunDelayStored = autoRunDelayStore.value;
     const setAutoRunDelay = autoRunDelayStore.setValue;
+    const autoStartHourStored = autoStartHourStore.value;
+    const setAutoStartHour = autoStartHourStore.setValue;
+    const autoIntervalHoursStored = autoIntervalHoursStore.value;
+    const setAutoIntervalHours = autoIntervalHoursStore.setValue;
     const [stopRequested, setStopRequested] = useState(false);
     // The settings live on their own view: the popup is one document, so this is
     // a view switch rather than a route. The diagnostics view sits behind the
@@ -101,6 +107,8 @@ function App() {
     const readDelay = clampSetting('readDelay', readDelayStored);
     const offerLinger = clampSetting('offerLinger', offerLingerStored);
     const autoRunDelay = clampSetting('autoRunDelay', autoRunDelayStored);
+    const autoStartHour = clampHourSetting('autoStartHour', autoStartHourStored);
+    const autoIntervalHours = clampHourSetting('autoIntervalHours', autoIntervalHoursStored);
 
     // The update badge is dismissed once the popup is opened — but the badge
     // doubles as the live search counter, so a running count is left alone.
@@ -194,7 +202,7 @@ function App() {
 
     const status = statusView({ isLoaded, isStopping, isRunning, results });
     const handlingCount = countNeedsHandling(results);
-    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, autoCheckinStore, autoOffersStore, offerLingerStore, readDelayStore, autoRunStore, autoRunDelayStore];
+    const bindings = [activeStore, autoDailyStore, searchesStore, timeoutStore, closeTimeStore, openFirstStore, claimStore, autoReadStore, autoCheckinStore, autoOffersStore, offerLingerStore, readDelayStore, autoRunStore, autoRunDelayStore, autoStartHourStore, autoIntervalHoursStore];
     const saveState = combinedSave(bindings.map((binding) => binding.saveState));
     const loadState = combinedLoad(bindings.map((binding) => binding.loadState));
     // Starting a round uses the values on screen, so it waits until every
@@ -260,6 +268,29 @@ function App() {
                     <div className="divider" />
                     <div className="param-grid">
                         <NumberInput
+                            id="autoStartHour"
+                            kind="autoStartHour"
+                            label="每日开始时间"
+                            unit="点"
+                            hint={`${HOUR_SETTING_LIMITS.autoStartHour.min}～${HOUR_SETTING_LIMITS.autoStartHour.max} 的整数`}
+                            value={autoStartHour}
+                            onChange={setAutoStartHour}
+                            disabled={settingsUnreadable}
+                        />
+                        <NumberInput
+                            id="autoIntervalHours"
+                            kind="autoIntervalHours"
+                            label="检查间隔"
+                            unit="小时"
+                            hint={`${HOUR_SETTING_LIMITS.autoIntervalHours.min}～${HOUR_SETTING_LIMITS.autoIntervalHours.max} 的整数`}
+                            value={autoIntervalHours}
+                            onChange={setAutoIntervalHours}
+                            disabled={settingsUnreadable}
+                        />
+                    </div>
+                    <p className="field-note">每天在「每日开始时间」之后才开始自动执行，这一天之前一律不跑；之后每隔「检查间隔」小时再检查一次，落在开始时间之前的那次自动跳过、顺延到次日开始时。开始时间填 <strong>0</strong> 表示不限时段（全天按间隔执行）。</p>
+                    <div className="param-grid">
+                        <NumberInput
                             id="autoRunDelay"
                             kind="autoRunDelay"
                             label="自动执行前等待"
@@ -270,7 +301,7 @@ function App() {
                             disabled={settingsUnreadable}
                         />
                     </div>
-                    <p className="field-note">浏览器启动和每约 6 小时的自动检查会先等待这段时间再开标签，给刚启动的浏览器留出窗口与页面就绪的时间；0 表示立即开始。手动「开始任务」不受影响。</p>
+                    <p className="field-note">浏览器启动和定时检查会先等待这段时间再开标签，给刚启动的浏览器留出窗口与页面就绪的时间；0 表示立即开始。手动「开始任务」不受影响。</p>
                 </section>
 
                 <div className="group">

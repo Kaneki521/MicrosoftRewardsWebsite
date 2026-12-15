@@ -8,6 +8,25 @@ export const TASK_KINDS = ['search', 'daily', 'claim', 'read', 'checkin', 'offer
 
 export type TaskKind = (typeof TASK_KINDS)[number];
 
+// 一轮内的执行顺序。每日活动与领取积分共用一次看板访问，作为同一阶段。
+// 先做短的、一次性任务，再做最长的搜索，最后做搜索之后的阅读。
+export const TASK_STAGES: readonly (readonly TaskKind[])[] = [
+    ['checkin'],
+    ['offers'],
+    ['daily', 'claim'],
+    ['search'],
+    ['read'],
+];
+
+// 把这一轮要做的任务排成有序阶段；同一阶段的多个任务一起启动（例如
+// daily+claim），不同阶段必须等上一阶段收尾后才启动。
+export function orderedTaskStages(kinds: TaskKind[]): TaskKind[][] {
+    const wanted = new Set(kinds);
+    return TASK_STAGES
+        .map((stage) => stage.filter((kind) => wanted.has(kind)))
+        .filter((stage) => stage.length > 0);
+}
+
 export type RunPhase = 'running' | 'stopping';
 
 // What one task ended as. `running` only exists while the round is in flight.
@@ -46,6 +65,17 @@ export type CommandReceipt = { accepted: true } | { accepted: false; reason: str
 export interface TaskRunState {
     id: number;
     phase: RunPhase;
+    // 本轮最初要做的任务，供“阅读是否需要等待搜索”这类判断使用。
+    plannedKinds?: TaskKind[];
+    // 尚未启动的任务阶段（有序）。持久化它是为了后台被回收后仍能从上一项
+    // 收尾处继续，而不是重新并发启动整轮。
+    queuedStages?: TaskKind[][];
+    // 当前正在执行的阶段（通常一个任务；daily+claim 共用一个看板）。空数组表示
+    // 上一阶段已收尾、可以启动下一阶段。
+    activeKinds?: TaskKind[];
+    // 单项签到重试：忽略当天已签记录，强制再提交一次。队列延迟启动后仍需保留
+    // 这个意图，所以随轮次一起持久化。
+    forceCheckin?: boolean;
     search: boolean;
     daily: boolean;
     claim: boolean;
@@ -61,6 +91,10 @@ export interface TaskRunState {
     // 本任务自己打开的 Rewards 标签页，也是它「已经开始」的证据：巡检与启动清理
     // 靠这个 id 关掉本轮的页面，而不是去关用户自己打开的 Rewards 页。
     offersTabId?: number;
+    // 「更多活动」自己的期限：到这一刻还没收尾，就说明后台在等页面或等核对结果时
+    // 被回收了。巡检与看门狗用它判中断；不要借用阅读的 readDeadline——两者没有
+    // 关系，借用会让一个只跑更多活动的轮次永远等不到判据。
+    offersDeadline?: number;
     // When the round started. The fallback deadline for a round whose dashboard
     // tab was never recorded (the create failed, or the worker died in the gap),
     // so a sweep cannot mistake a just-started round for an abandoned one.

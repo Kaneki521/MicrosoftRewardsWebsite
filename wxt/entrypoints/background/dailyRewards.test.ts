@@ -8,6 +8,14 @@ import { beginRun } from './taskRun';
 import { getStorageItem } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { RESULTS_KEY, type TaskResults } from '@/entrypoints/utils/runState';
+import { closeRewardsPage, openRewardsPage, probeCards } from './rewardsPage';
+
+// 页面复核默认“读不到”：走原来的结果，不影响下面这些焦点相关的用例。
+vi.mock('./rewardsPage', () => ({
+    openRewardsPage: vi.fn(async () => null),
+    closeRewardsPage: vi.fn(async () => {}),
+    probeCards: vi.fn(async () => null),
+}));
 
 // The dashboard tab id every mock here hands out, and the tab the user was on
 // before the round started.
@@ -85,9 +93,9 @@ async function startDashboardRound(): Promise<FocusedRound> {
     };
 }
 
-function reportDone(round: FocusedRound): void {
+function reportDone(round: FocusedRound, daily: { status: string; reason?: string } = { status: 'completed' }): void {
     round.messages.forEach((listener) => listener(
-        { action: 'dashboardDone', runId: round.runId, daily: { status: 'completed' } },
+        { action: 'dashboardDone', runId: round.runId, daily },
         { tab: { id: DASHBOARD_ID } }
     ));
 }
@@ -103,10 +111,58 @@ describe('openDailyRewards 结束与子页面的焦点处理', () => {
     beforeEach(() => {
         fakeBrowser.reset();
         vi.restoreAllMocks();
+        // 模块级 mock 的调用次数不会随 restoreAllMocks 清掉，这里显式清零。
+        vi.clearAllMocks();
         // The visit arms long safety timers nothing here waits on.
         vi.useFakeTimers();
+        vi.mocked(openRewardsPage).mockResolvedValue(null);
+        vi.mocked(probeCards).mockResolvedValue(null);
     });
     afterEach(() => vi.useRealTimers());
+
+    // 「已点击 3 张卡片，页面没有完成标记」这类含糊结果，用 /earn 上
+    // 「每日连续打卡活动」卡片的「活动: a/b」复核，给出确定结论。
+    it('页面显示活动 3/3 时把含糊的日常活动结果改为已完成', async () => {
+        vi.mocked(openRewardsPage).mockResolvedValue({ tabId: 88, owned: true });
+        vi.mocked(probeCards).mockResolvedValue({ checkin: null, dailySet: { done: 3, total: 3 } });
+        const round = await startDashboardRound();
+
+        reportDone(round, { status: 'unconfirmed', reason: '已点击 3 张卡片，页面没有完成标记' });
+        await flush();
+
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.daily?.status).toBe('completed');
+        expect(results?.daily?.reason).toContain('3/3');
+        // 复核用的页面是自己开的，读完关掉。
+        expect(closeRewardsPage).toHaveBeenCalled();
+    });
+
+    it('页面显示活动 2/3 时如实写明还差一个', async () => {
+        vi.mocked(openRewardsPage).mockResolvedValue({ tabId: 88, owned: true });
+        vi.mocked(probeCards).mockResolvedValue({ checkin: null, dailySet: { done: 2, total: 3 } });
+        const round = await startDashboardRound();
+
+        reportDone(round, { status: 'unconfirmed', reason: '已点击 3 张卡片，页面没有完成标记' });
+        await flush();
+
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.daily?.status).toBe('unconfirmed');
+        expect(results?.daily?.reason).toContain('2/3');
+        expect(results?.daily?.reason).toContain('还差 1 个');
+    });
+
+    it('已经有确定结论的结果不再复核', async () => {
+        vi.mocked(openRewardsPage).mockResolvedValue({ tabId: 88, owned: true });
+        vi.mocked(probeCards).mockResolvedValue({ checkin: null, dailySet: { done: 1, total: 3 } });
+        const round = await startDashboardRound();
+
+        reportDone(round, { status: 'completed' });
+        await flush();
+
+        expect(probeCards).not.toHaveBeenCalled();
+        const results = await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL);
+        expect(results?.daily?.status).toBe('completed');
+    });
 
     // A09: the round used to reactivate the pre-round tab unconditionally, so
     // a user who had switched away on purpose was pulled back. The restore now

@@ -50,6 +50,12 @@ export const DEFAULTS = {
     // round with "No current window" — a failure that used to burn the day's
     // attempt. 0 starts immediately.
     autoRunDelay: 10,
+    // 每天几点之后才开始自动执行（本地时间）。这个小时之前一律不跑，这一天
+    // 的第一轮排在这个小时之后。0 表示“不限时段”：静默窗口为空，全天按间隔跑。
+    autoStartHour: 7,
+    // 之后每隔几小时检查一次。第一轮之后由它决定后续节奏；落进静默窗口的那次
+    // 会被跳过并顺延到下一个开始时刻。
+    autoIntervalHours: 6,
 } as const;
 
 // Shortcut counts for the search-count field. They are not an account tier:
@@ -82,13 +88,40 @@ export const SETTING_LIMITS: Record<NumericSetting, { min: number; max: number }
     offerLinger: { min: 3, max: 120 },
 };
 
+// 每日自动执行的时刻参数。单独一套范围表：它们的单位是小时，与上面那套
+// 「秒 / 次数」的设置混在一起会让提示文案和校验都别扭。
+export type HourSetting = 'autoStartHour' | 'autoIntervalHours';
+
+export const HOUR_SETTING_LIMITS: Record<HourSetting, { min: number; max: number }> = {
+    // 0 表示不限时段（静默窗口为空）。
+    autoStartHour: { min: 0, max: 23 },
+    autoIntervalHours: { min: 1, max: 24 },
+};
+
+export function clampHourSetting(kind: HourSetting, value: unknown): number {
+    if (typeof value === 'number' && Number.isInteger(value)) {
+        const { min, max } = HOUR_SETTING_LIMITS[kind];
+        if (value >= min && value <= max) return value;
+    }
+    return DEFAULTS[kind];
+}
+
 // Whole integers only. A blank field, a decimal and anything outside the range
 // are not a setting — the caller keeps the previous value.
-export function parseSettingInput(kind: NumericSetting, raw: string): number | null {
+// 输入框里允许的两种数字设置：以「秒 / 次数」计的，和以「小时」计的。
+export type InputSetting = NumericSetting | HourSetting;
+
+function limitsOf(kind: InputSetting): { min: number; max: number } {
+    return kind in SETTING_LIMITS
+        ? SETTING_LIMITS[kind as NumericSetting]
+        : HOUR_SETTING_LIMITS[kind as HourSetting];
+}
+
+export function parseSettingInput(kind: InputSetting, raw: string): number | null {
     const text = raw.trim();
     if (!/^\d+$/.test(text)) return null;
     const value = Number(text);
-    const { min, max } = SETTING_LIMITS[kind];
+    const { min, max } = limitsOf(kind);
     if (value < min || value > max) return null;
     return value;
 }

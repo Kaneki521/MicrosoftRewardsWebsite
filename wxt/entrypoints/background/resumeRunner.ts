@@ -12,7 +12,7 @@
 // 这样「继续任务」只补没做完的部分，也不会因为重启而把当天的活动做第二遍。
 import type { TaskKind, TaskRunState } from '@/entrypoints/utils/runState';
 import { localDateId } from '@/entrypoints/utils/localDate';
-import { endRun, readConfig, revokeAttempt, settleUnresolved, currentRun } from './taskRun';
+import { endRun, readConfig, revokeAttempt, settleUnresolved, currentRun, currentStage, claimNextStage } from './taskRun';
 import { finishSearch, resumeSearches, stopSearches } from './searchRunner';
 import { finishRead, resumeReading, stopReading } from './readRunner';
 import { finishCheckin } from './checkinRunner';
@@ -40,10 +40,15 @@ export async function resumeStaleRound(run: TaskRunState): Promise<boolean> {
         await markOneShot(run.id, kind);
     }
 
-    // 搜索：从已完成的次数接着开，不重头来。
+    // 只有队列里的当前阶段能恢复。旧记录没有队列时，claimNextStage 会按剩余
+    // 任务顺序补出来；一天一次的任务已经在上一步收掉，所以这里只会轮到搜索
+    // 或阅读。
+    const stage = (await currentStage(run.id)) ?? (await claimNextStage(run.id));
+    if (!stage) return (await currentRun()) != null;
+
     const probe = await probeNormalWindow();
     const windowId = probe.known ? probe.windowId : undefined;
-    if (run.search) {
+    if (stage.includes('search')) {
         const config = await readConfig();
         if (!config) {
             await finishSearch(run.id, { status: 'failed', reason: '本轮搜索配置丢失' });
@@ -51,9 +56,7 @@ export async function resumeStaleRound(run: TaskRunState): Promise<boolean> {
             await resumeSearches(run.id, config, windowId);
         }
     }
-
-    // 阅读：按已认领的步骤往后排一步。
-    if (run.read) await resumeReading(run.id);
+    if (stage.includes('read')) await resumeReading(run.id);
 
     const after = await currentRun();
     return after != null && after.id === run.id;

@@ -13,6 +13,7 @@ import {
 } from '@/entrypoints/utils/rewardsRecognition';
 import { PROBE_ATTRIBUTES, waitForMatch } from '@/entrypoints/utils/waitForMatch';
 import { clickOfferCards, verifyOfferCards } from '@/entrypoints/utils/offerFlow';
+import { parseCheckinCard, parseDailySetCard, rewardsCardsRendered } from '@/entrypoints/utils/checkinCard';
 import { oncePerPageRun } from '@/entrypoints/utils/oncePerPageRun';
 import { RUN_KEY, type TaskResult, type TaskRunState } from '@/entrypoints/utils/runState';
 import { storage } from '#imports';
@@ -38,9 +39,31 @@ export default defineContentScript({
         browser.runtime.onMessage.addListener((request: DashboardRequest) => {
             if (request.action === 'runDashboard') void runDashboard(request);
             if (request.action === 'runOffers') void runOffers(request);
+            if (request.action === 'probeCards') void probeCards(request);
         });
     },
 });
+
+// 读 /earn 上的打卡卡片：签到状态与日常活动的完成度。后台用它们做独立判据
+// （签到看「签到: a/b」，日常活动看「活动: a/b」）。卡片还没渲染出来时等一下，
+// 但等待有上限——读不到就如实回 null，由后台退回接口判据。
+const CARD_RENDER_TIMEOUT_MS = 15000;
+
+async function probeCards(request: DashboardRequest): Promise<void> {
+    const reading = await waitForMatch(() => {
+        if (!rewardsCardsRendered(document)) return null;
+        return { checkin: parseCheckinCard(document), dailySet: parseDailySetCard(document) };
+    }, CARD_RENDER_TIMEOUT_MS, document.body, [...PROBE_ATTRIBUTES, 'class']);
+
+    browser.runtime
+        .sendMessage({
+            action: 'probedCards',
+            runId: request.runId,
+            checkin: reading?.checkin ?? null,
+            dailySet: reading?.dailySet ?? null,
+        })
+        .catch(() => {});
+}
 
 // 「更多活动」的一次执行。点击与核对分两次消息：页面刷新会结束当前脚本，
 // 所以核对必须在刷新后的页面上重新发起。
@@ -51,7 +74,22 @@ async function runOffers(request: DashboardRequest): Promise<void> {
         browser.runtime.sendMessage({ action: 'offersVerified', runId: request.runId, outcome }).catch(() => {});
         return;
     }
-    const outcome = await clickOfferCards(stopped);
+    const outcome = await clickOfferCards(stopped, (clicked, total) => {
+        // 进度上报：后台没有别的事件可等，这条消息是它不被 MV3 回收的依据。
+        browser.runtime.sendMessage({ action: 'offersProgress', runId: request.runId, clicked, total }).catch(() => {});
+    }, (event) => {
+        browser.runtime
+            .sendMessage({
+                action: 'offersProgress',
+                runId: request.runId,
+                clicked: event.clicked,
+                total: event.total,
+                event: event.type,
+                title: event.title,
+                reason: event.reason,
+            })
+            .catch(() => {});
+    });
     browser.runtime.sendMessage({ action: 'offersClicked', runId: request.runId, outcome }).catch(() => {});
 }
 

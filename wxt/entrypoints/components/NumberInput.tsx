@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import { parseSettingInput, type NumericSetting } from '@/entrypoints/utils/settings';
+import { parseSettingInput, type InputSetting } from '@/entrypoints/utils/settings';
 
 interface NumberInputProps {
     id: string;
     label: string;
-    kind: NumericSetting;
+    kind: InputSetting;
     value: number;
     hint: string;
     unit: string;

@@ -6,11 +6,9 @@ import { buildSearchQuery, buildSearchUrl, nextDelayMs, shouldOpenMore } from '@
 import { getStorageItem } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
 import { clearBadge, setSearchCountBadge } from '@/entrypoints/utils/browserAction';
-import { DEFAULTS, clampSetting } from '@/entrypoints/utils/settings';
 import type { RunConfig } from '@/entrypoints/utils/runState';
 import { trackTab, untrackTab } from './tabCleanup';
 import { NO_WINDOW_REASON, isWindowUnavailableError, resolveWindowId, withWindowId } from './tabWindow';
-import { scheduleReadingStart } from './readRunner';
 import { localDateId } from '@/entrypoints/utils/localDate';
 import { claimStep, clearSearchGrants, currentRun, endRun, noteSearchDeadline, noteSearchTab, readConfig, readProgress, readSearchGrants, recordResult, revokeAttempt, revokeSearchGrants, writeProgress, writeProgressIfRunning, type TaskRunState } from './taskRun';
 
@@ -258,19 +256,9 @@ export async function finishSearch(runId: number, result: { status: 'completed' 
                 if (result.status === 'cancelled') await revokeSearchGrants(runId);
             } finally {
                 if (settled) {
-                    // 搜索这一半收尾之后才轮到阅读。等待秒数取本轮开始时冻结的
-                    // 配置，运行中改设置只影响下一轮；配置丢失时用默认值。
-                    // 先安排阅读再清搜索标记：否则中间这一小段里 read 既没有
-                    // 期限、搜索标记又已落下，巡检可能把健康的阅读误判为中断。
-                    const config = await readConfig();
-                    const delaySeconds = clampSetting('readDelay', config?.readDelay ?? DEFAULTS.readDelay);
-                    try {
-                        await scheduleReadingStart(runId, delaySeconds * 1000);
-                    } catch {
-                        // 起跑安排失败时仍要让搜索结束；阅读由巡检按兜底期限收尾。
-                    } finally {
-                        await endRun(runId, 'search');
-                    }
+                    // 搜索收尾后不再直接安排阅读：阅读是队列里的下一阶段，
+                    // endRun 会统一推进。这里只结束搜索标记。
+                    await endRun(runId, 'search');
                 }
             }
         }

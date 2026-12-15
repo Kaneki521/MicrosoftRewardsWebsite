@@ -30,6 +30,17 @@ export interface OfferClickPlan {
 export interface OfferClickOutcome {
     plan: OfferClickPlan;
     clicked: number;
+    // 计划中的卡片为什么没有全部点完：被停止、重排后找不到，或节点已脱离页面。
+    stopReason?: 'stopped' | 'missing' | 'detached';
+    stoppedAtTitle?: string;
+}
+
+export interface OfferClickEvent {
+    type: 'start' | 'ok' | 'stop';
+    title?: string;
+    clicked: number;
+    total: number;
+    reason?: OfferClickOutcome['stopReason'];
 }
 
 export interface OfferVerifyOutcome {
@@ -44,7 +55,21 @@ const SKIP_REASON: Record<string, string> = {
     completed: '已完成',
     'no-reward': '不计分',
     'off-site': '站外链接',
+    'no-target': '会在当前页跳转',
+    quest: '多任务合集',
+    untitled: '无标题推广位',
 };
+
+// 把跳过原因汇总成一句人话，写进结果里。用户看到「跳过 5 张」时能知道为什么，
+// 不必再去翻页面。
+export function skipSummary(skipped: { reason: string }[]): string {
+    const counts = new Map<string, number>();
+    for (const entry of skipped) {
+        const label = SKIP_REASON[entry.reason] ?? entry.reason;
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return [...counts.entries()].map(([label, count]) => `${label} ${count} 张`).join('、');
+}
 
 export async function planOfferClicks(stopped: () => Promise<boolean>): Promise<OfferClickPlan | null> {
     const reading = await waitForMatch((): OfferClickPlan | null => {
@@ -56,19 +81,71 @@ export async function planOfferClicks(stopped: () => Promise<boolean>): Promise<
 }
 
 // 点击之前先确认本轮还在进行，且卡片仍在页面上；两者任一不成立就停下。
-export async function clickOfferCards(stopped: () => Promise<boolean>): Promise<OfferClickOutcome> {
+//
+// onProgress 每点完一张回调一次。后台靠这条消息判断「流程还活着」：它在等内容
+// 脚本回报结果时没有任何事件，MV3 会在 30 秒空闲后回收它——那正是 2026-12-13
+// 卡死的另一半原因。进度消息会重置空闲计时。
+export async function clickOfferCards(
+    stopped: () => Promise<boolean>,
+    onProgress?: (clicked: number, total: number) => void,
+    onEvent?: (event: OfferClickEvent) => void
+): Promise<OfferClickOutcome> {
     const plan = describeCards();
+    const targets = findOfferCards(document).cards.map((card) => ({
+        title: card.title,
+        href: card.anchor.href,
+    }));
+    const used = new WeakSet<HTMLAnchorElement>();
     let clicked = 0;
+    let stopReason: OfferClickOutcome['stopReason'];
+    let stoppedAtTitle: string | undefined;
+
     for (let index = 0; index < plan.cards.length; index += 1) {
-        if (await stopped()) break;
-        const anchor = clickableAnchors()[index];
-        if (!anchor || !anchor.isConnected) break;
+        const target = targets[index] ?? { title: plan.cards[index].title, href: '' };
+        if (await stopped()) {
+            stopReason = 'stopped';
+            stoppedAtTitle = target.title;
+            onEvent?.({ type: 'stop', title: target.title, clicked, total: plan.cards.length, reason: stopReason });
+            break;
+        }
+        const anchor = locateAnchor(target, used);
+        if (!anchor) {
+            stopReason = 'missing';
+            stoppedAtTitle = target.title;
+            onEvent?.({ type: 'stop', title: target.title, clicked, total: plan.cards.length, reason: stopReason });
+            break;
+        }
+        if (!anchor.isConnected) {
+            stopReason = 'detached';
+            stoppedAtTitle = target.title;
+            onEvent?.({ type: 'stop', title: target.title, clicked, total: plan.cards.length, reason: stopReason });
+            break;
+        }
+        onEvent?.({ type: 'start', title: target.title, clicked, total: plan.cards.length });
         anchor.click();
+        used.add(anchor);
         clicked += 1;
+        onProgress?.(clicked, plan.cards.length);
+        onEvent?.({ type: 'ok', title: target.title, clicked, total: plan.cards.length });
         if (index < plan.cards.length - 1) await wait(OFFER_CLICK_GAP_MS);
     }
     if (clicked > 0) await wait(SETTLE_AFTER_LAST_CLICK_MS);
-    return { plan, clicked };
+    return { plan, clicked, stopReason, stoppedAtTitle };
+}
+
+// 页面重排后按下标取元素会漏点：每次都按「标题 + 链接」重新找还没点过的那一张。
+function locateAnchor(
+    target: { title: string; href: string },
+    used: WeakSet<HTMLAnchorElement>
+): HTMLAnchorElement | null {
+    const cards = findOfferCards(document).cards;
+    for (const card of cards) {
+        if (used.has(card.anchor)) continue;
+        if (card.title !== target.title) continue;
+        if (target.href && card.anchor.href !== target.href) continue;
+        return card.anchor;
+    }
+    return null;
 }
 
 // 刷新页面后重新读一遍卡片状态。页面刷新会结束当前脚本，所以这一步由后台在

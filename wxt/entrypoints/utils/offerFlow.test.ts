@@ -9,7 +9,7 @@ let clicks: string[] = [];
 
 function install(cards: { title: string; href: string; done?: boolean; points?: string }[]): void {
     const markup = cards.map((card) => `
-        <a class="rounded-cornerCardDefault" href="${card.href}" data-title="${card.title}">
+        <a class="rounded-cornerCardDefault" href="${card.href}" target="_blank" data-title="${card.title}">
             <span>${card.title}</span><span>说明</span>${card.points ? `<span>${card.points}</span>` : ''}${card.done ? '<span>已完成</span>' : ''}
         </a>`).join('');
     document.body.innerHTML = `<main>${markup}</main>`;
@@ -86,6 +86,53 @@ describe('更多活动的点击流程', () => {
 
         expect(clicks).toEqual(['甲']);
         expect(outcome.clicked).toBe(1);
+    });
+
+    it('点击后页面重排也能按标题与链接找到剩余卡片，不会漏点第三张', async () => {
+        install([
+            { title: '甲', href: QUIZ, points: '+5' },
+            { title: '乙', href: QUIZ, points: '+5' },
+            { title: '丙', href: QUIZ, points: '+5' },
+        ]);
+        let rerendered = false;
+        document.querySelector('a')!.addEventListener('click', () => {
+            if (rerendered) return;
+            rerendered = true;
+            // 模拟 SPA 重排：整批节点被替换成新的 <a>。
+            const parent = document.querySelector('main')!;
+            parent.innerHTML = parent.innerHTML;
+            for (const anchor of document.querySelectorAll<HTMLAnchorElement>('a.rounded-cornerCardDefault')) {
+                anchor.addEventListener('click', () => clicks.push(anchor.dataset.title ?? ''));
+            }
+        });
+
+        const pending = clickOfferCards(notStopped);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(OFFER_CLICK_GAP_MS * 2 + 3000);
+        const outcome = await pending;
+
+        expect(clicks).toEqual(['甲', '乙', '丙']);
+        expect(outcome.clicked).toBe(3);
+    });
+
+    it('第三张在重排后消失时记下原因，不静默少点一张', async () => {
+        install([
+            { title: '甲', href: QUIZ, points: '+5' },
+            { title: '乙', href: QUIZ, points: '+5' },
+            { title: '丙', href: QUIZ, points: '+5' },
+        ]);
+        document.querySelector('a')!.addEventListener('click', () => {
+            document.querySelectorAll('a.rounded-cornerCardDefault')[2]?.remove();
+        });
+
+        const pending = clickOfferCards(notStopped);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(OFFER_CLICK_GAP_MS + 6000);
+        const outcome = await pending;
+
+        expect(outcome.clicked).toBe(2);
+        expect(outcome.stopReason).toBe('missing');
+        expect(outcome.stoppedAtTitle).toBe('丙');
     });
 
     it('核对时把仍可点击的卡片算作未完成', async () => {

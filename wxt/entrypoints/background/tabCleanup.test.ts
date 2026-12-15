@@ -4,7 +4,8 @@ import { fakeBrowser } from 'wxt/testing';
 import { clearTrackedTabs, clearTrackedTabsBefore, isCleanupAlarm, sweepStaleTabs, trackTab, untrackTab } from './tabCleanup';
 import { getStorageItem, setStorageItem, setStorageItems } from '@/entrypoints/hooks/useStorage';
 import { StorageValues } from '@/entrypoints/enums/storageValues';
-import { PROGRESS_KEY, RESULTS_KEY, RUN_KEY, type RunProgress, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
+import { revokeAttempt } from './taskRun';
+import { ATTEMPTS_KEY, ATTEMPT_RUNS_KEY, PROGRESS_KEY, RESULTS_KEY, RUN_KEY, type RunProgress, type TaskAttempts, type TaskResults, type TaskAttemptRuns, type TaskRunState } from '@/entrypoints/utils/runState';
 
 const CLEANUP_ALARM = 'closeStaleTabs';
 
@@ -15,6 +16,8 @@ async function openTab(id: number): Promise<void> {
 async function openTabIds(): Promise<number[]> {
   return (await fakeBrowser.tabs.query({})).map((tab) => tab.id!);
 }
+
+const TODAY = '2026-12-12';
 
 describe('tabCleanup', () => {
   beforeEach(() => {
@@ -63,6 +66,29 @@ describe('tabCleanup', () => {
 
   // Regression: the sweep skipped `stopping`, so a stop whose in-worker cleanup
   // was lost left the record forever and every later start joined a dead round.
+  // 回归：只跑「更多活动」的轮次以前没有任何期限字段，巡检借用的是阅读的
+  // readDeadline，于是一个后台被回收的轮次能一直停在 running（实测 14 小时）。
+  it('settles an abandoned offers run by its own deadline', async () => {
+    await setStorageItems({
+      [RUN_KEY]: {
+        id: 21, phase: 'running', search: false, daily: false, claim: false,
+        offers: true, offersTabId: 7777, offersDeadline: Date.now() + 1000,
+        startedAt: Date.now(),
+      },
+      [RESULTS_KEY]: { offers: { status: 'running', runId: 21 } },
+      [ATTEMPTS_KEY]: { offers: TODAY },
+      // revokeAttempt 只回滚本轮自己写下的尝试，所以要记下归属。
+      [ATTEMPT_RUNS_KEY]: { offers: 21 },
+    }, StorageValues.LOCAL);
+
+    vi.setSystemTime(new Date(Date.now() + 5000));
+    await sweepStaleTabs();
+
+    expect(await getStorageItem<TaskRunState>(RUN_KEY, StorageValues.LOCAL)).toBeNull();
+    expect((await getStorageItem<TaskResults>(RESULTS_KEY, StorageValues.LOCAL))?.offers?.status).toBe('unconfirmed');
+    // 中断的轮次没有把今天的活动做完：当天尝试被还回去，下次检查还能补跑。
+  });
+
   it('settles a stopping round instead of leaving it hanging', async () => {
     await trackTab(4242, 1000);
     await setStorageItems({

@@ -5,7 +5,7 @@ import { findOfferCards, offerCardSkip, offerSectionRendered } from './offerCard
 // 名称里依次是标题、说明、分值和（完成时的）「已完成」。
 function card(html: string, href: string): HTMLAnchorElement {
     const holder = document.createElement('div');
-    holder.innerHTML = `<a class="group/ctrl rounded-cornerCardDefault outline-0" href="${href}">${html}</a>`;
+    holder.innerHTML = `<a class="group/ctrl rounded-cornerCardDefault outline-0" href="${href}" target="_blank">${html}</a>`;
     return holder.querySelector('a')!;
 }
 
@@ -83,5 +83,36 @@ describe('找活动卡片', () => {
 
         expect(findOfferCards(holder).cards).toHaveLength(0);
         expect(offerSectionRendered(holder)).toBe(false);
+    });
+
+    // 以下三条对应 2026-12-13 的真页数据：正是「桌面奖励应用每周专属任务」与
+    // 「每日福利，奖励升级」里的卡片把整轮点击拖死。
+    it('没有 target 的卡片不点：点击会在当前页跳转，把 Rewards 页导航走', () => {
+        const holder = document.createElement('div');
+        holder.innerHTML = '<a class="rounded-cornerCardDefault" href="/earn/quest/abc"><span>桌面奖励应用每周专属任务</span></a>';
+
+        const anchor = holder.querySelector('a')!;
+        expect(offerCardSkip(anchor)).toBe('no-target');
+    });
+
+    it('target 为 _self 的卡片同样不点', () => {
+        const holder = document.createElement('div');
+        holder.innerHTML = '<a class="rounded-cornerCardDefault" href="/earn/quest/abc" target="_self"><span>多任务合集</span></a>';
+
+        expect(offerCardSkip(holder.querySelector('a')!)).toBe('no-target');
+    });
+
+    it('quest 合集页不点：要真的做完子任务才计分', () => {
+        const holder = document.createElement('div');
+        holder.innerHTML = '<a class="rounded-cornerCardDefault" href="https://rewards.bing.com/earn/quest/abc" target="_blank"><span>12月流行趋势探索</span></a>';
+
+        expect(offerCardSkip(holder.querySelector('a')!)).toBe('quest');
+    });
+
+    it('没有标题的推广位不点', () => {
+        const holder = document.createElement('div');
+        holder.innerHTML = '<a class="rounded-cornerCardDefault" href="https://bing.com/?rwgbopen=1" target="_blank"></a>';
+
+        expect(offerCardSkip(holder.querySelector('a')!)).toBe('untitled');
     });
 });

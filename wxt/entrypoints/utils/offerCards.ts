@@ -26,7 +26,7 @@ export interface OfferCard {
     points: number | null;
 }
 
-export type OfferCardSkip = 'completed' | 'no-reward' | 'off-site';
+export type OfferCardSkip = 'completed' | 'no-reward' | 'off-site' | 'no-target' | 'quest' | 'untitled';
 
 // 一张卡片被判为不该点的理由，按检查顺序返回；返回 null 表示可以点。
 export function offerCardSkip(anchor: HTMLAnchorElement): OfferCardSkip | null {
@@ -34,6 +34,13 @@ export function offerCardSkip(anchor: HTMLAnchorElement): OfferCardSkip | null {
     // 完成状态是名称末尾的状态词。只认末尾，避免把标题里碰巧带「完成」二字的
     // 卡片（如「完成此拼图」）当成已完成。
     if (/(^|\s)已完成$/.test(name)) return 'completed';
+    // 没有标题的卡片是推广位（如「每日福利，奖励升级」里的几张），既看不出分值
+    // 也无从判断是否计分。
+    if (!name.trim()) return 'untitled';
+    // 点击会在当前页跳转的卡片一律不点：那会把 Rewards 页导航走，正在点击的
+    // 内容脚本当场被销毁，后台再也收不到结果（2026-12-13 卡死的直接原因）。
+    const target = anchor.getAttribute('target');
+    if (target == null || target.trim() === '' || target.trim() === '_self') return 'no-target';
 
     let url: URL;
     try {
@@ -44,6 +51,9 @@ export function offerCardSkip(anchor: HTMLAnchorElement): OfferCardSkip | null {
     // 大小写不敏感：Bing 的跟踪参数两种写法都用过。
     if ([...url.searchParams.keys()].some((key) => key.toLowerCase() === 'rnoreward')) return 'no-reward';
     if (!isBingHost(url.hostname)) return 'off-site';
+    // quest 是「多个子任务」的合集页，要真的把子任务做完才计分，不属于打开就
+    // 得分的活动；它的卡片同时也没有 target，这里是第二道保险。
+    if (/\/earn\/quest\//i.test(url.pathname)) return 'quest';
     return null;
 }
 

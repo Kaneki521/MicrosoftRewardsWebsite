@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { browser } from 'wxt/browser';
 import { PROGRESS_KEY, RUN_KEY, type RunProgress, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
 import { READ_OFFERS_KEY, READ_PROGRESS_KEY, type ReadOfferSnapshot, type ReadRunProgress } from '@/entrypoints/utils/readTask';
+import { DEBUG_LOG_KEY, type DebugLogEntry } from '@/entrypoints/utils/debugLog';
 import {
     buildDiagnosticReport,
     diagnosticFileName,
@@ -29,7 +30,7 @@ export default function DiagnosticsPanel({ results }: { results: TaskResults }) 
         void (async () => {
             try {
                 const [stored, alarm] = await Promise.all([
-                    browser.storage.local.get([RUN_KEY, PROGRESS_KEY, SCHEDULE_STAMP_KEY, READ_PROGRESS_KEY, READ_OFFERS_KEY]),
+                    browser.storage.local.get([RUN_KEY, PROGRESS_KEY, SCHEDULE_STAMP_KEY, READ_PROGRESS_KEY, READ_OFFERS_KEY, DEBUG_LOG_KEY]),
                     browser.alarms.get(DAILY_CHECK_ALARM),
                 ]);
                 if (cancelled) return;
@@ -45,6 +46,7 @@ export default function DiagnosticsPanel({ results }: { results: TaskResults }) 
                     scheduleNotedAt: typeof stamp === 'number' ? stamp : null,
                     readProgress: (stored[READ_PROGRESS_KEY] ?? null) as ReadRunProgress | null,
                     readOffers: (stored[READ_OFFERS_KEY] ?? null) as ReadOfferSnapshot | null,
+                    log: (stored[DEBUG_LOG_KEY] ?? null) as DebugLogEntry[] | null,
                 }));
             } catch {
                 if (!cancelled) setFailed(true);

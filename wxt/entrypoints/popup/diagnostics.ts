@@ -1,5 +1,6 @@
 import { RECOGNIZER_VERSION, RECOGNITION_CAUSES } from '@/entrypoints/utils/rewardsRecognition';
 import type { ReadOfferSnapshot, ReadRunProgress } from '@/entrypoints/utils/readTask';
+import type { DebugLogEntry } from '@/entrypoints/utils/debugLog';
 import { TASK_KINDS, type RunProgress, type TaskResult, type TaskResults, type TaskRunState } from '@/entrypoints/utils/runState';
 
 // A11 脱敏诊断。导出不是存储对象的拷贝，而是白名单字段的重新构造：
@@ -25,6 +26,9 @@ export interface DiagnosticInput {
     // 最近一次 /dapi/me 里命中阅读 offer 的原始解读：同一 offerid 出现多条时
     // 判定只用第一条，条数与各条进度是排查“跳过”的关键证据。
     readOffers?: ReadOfferSnapshot | null;
+    // 后台最近的状态变化记录（环形缓冲的最后一段）。MV3 回收 worker 后
+    // console 会一起消失，这份记录是唯一能还原“卡在哪一步”的现场。
+    log?: DebugLogEntry[] | null;
 }
 
 export interface DiagnosticTaskResult {
@@ -58,6 +62,16 @@ export interface DiagnosticReport {
     read: DiagnosticReadProgress | null;
     // /dapi/me 里命中阅读 offer 的全部记录（最近一次读取的快照）。
     readOffers: DiagnosticReadOffers | null;
+    // 最近的状态变化，按时间正序，最后一条最新。
+    log: DiagnosticLogEntry[];
+}
+
+export interface DiagnosticLogEntry {
+    at: string;
+    kind: string;
+    event: string;
+    runId: number | null;
+    detail: Record<string, string | number | boolean> | null;
 }
 
 export interface DiagnosticReadProgress {
@@ -221,7 +235,32 @@ export function buildDiagnosticReport(input: DiagnosticInput): DiagnosticReport 
         },
         read: readProgressOf(input.readProgress),
         readOffers: readOffersOf(input.readOffers),
+        log: logOf(input.log),
     };
+}
+
+// 日志只保留字段清晰的部分；detail 里的值原样带出（写入方只放短标量）。
+function logOf(entries: DebugLogEntry[] | null | undefined): DiagnosticLogEntry[] {
+    if (!Array.isArray(entries)) return [];
+    const out: DiagnosticLogEntry[] = [];
+    for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const scalar = entry.d && typeof entry.d === 'object' ? entry.d : undefined;
+        out.push({
+            at: iso(num(entry.t) ?? 0) ?? new Date(0).toISOString(),
+            kind: String(entry.k ?? ''),
+            event: String(entry.ev ?? ''),
+            runId: num(entry.runId) ?? null,
+            detail: scalar
+                ? Object.fromEntries(
+                    Object.entries(scalar)
+                        .filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value))
+                        .map(([key, value]) => [key, typeof value === 'string' ? value.slice(0, 120) : value as number | boolean])
+                )
+                : null,
+        });
+    }
+    return out;
 }
 
 export function formatDiagnosticReport(report: DiagnosticReport): string {
